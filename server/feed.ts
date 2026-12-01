@@ -487,6 +487,7 @@ const calendarEventsProvider: FeedProvider = ({ agendaEvents, now }) => {
 
 const upkeepDueProvider: FeedProvider = ({ db, now }) => {
   const dateKey = toDateKey(now);
+  const windowDays = db.settings.upkeepUpcomingDays ?? 14;
   const items: FeedItem[] = [];
 
   for (const item of db.upkeepItems) {
@@ -495,7 +496,7 @@ const upkeepDueProvider: FeedProvider = ({ db, now }) => {
     if (!due) continue;
 
     const diff = daysBetweenCalendarDates(now, due);
-    if (diff > 14) continue;
+    if (diff > windowDays) continue;
 
     let title: string;
     let detail: string;
@@ -566,6 +567,7 @@ export function generateActivityFeed(
   now = new Date()
 ): FeedItem[] {
   const dismissed = new Set(db.settings.dismissedFeedIds ?? []);
+  const enabledMap = db.settings.enabledFeedSources ?? {};
   const ctx: FeedProviderContext = {
     db,
     stocksWithQuotes,
@@ -577,6 +579,7 @@ export function generateActivityFeed(
   const allItems = FEED_PROVIDERS.flatMap((provider) => provider(ctx));
 
   return allItems
+    .filter((item) => enabledMap[item.source] !== false)
     .filter((item) => !dismissed.has(item.id))
     .sort((a, b) => b.priority - a.priority);
 }

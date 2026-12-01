@@ -6,6 +6,8 @@ import {
   Leaf,
   Moon,
   RefreshCw,
+  Search,
+  Settings,
   Sun,
   UtensilsCrossed,
   Wallet,
@@ -26,6 +28,8 @@ interface TopBarProps {
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
   onRefreshQuotes: () => void;
+  onOpenSearch: () => void;
+  onOpenSettings: () => void;
   refreshing: boolean;
   quotesUpdatedAt: string | null;
   counts: {
@@ -50,6 +54,8 @@ export function TopBar({
   theme,
   onToggleTheme,
   onRefreshQuotes,
+  onOpenSearch,
+  onOpenSettings,
   refreshing,
   quotesUpdatedAt,
   counts,
@@ -138,6 +144,16 @@ export function TopBar({
         <div className="topbar-actions">
           <button
             type="button"
+            className="btn btn-icon topbar-search-btn"
+            onClick={onOpenSearch}
+            title="Search & Quick Capture (Ctrl+K)"
+            aria-label="Open search and quick capture"
+          >
+            <Search size={15} />
+          </button>
+
+          <button
+            type="button"
             className="btn btn-sm topbar-sync-btn"
             onClick={onRefreshQuotes}
             disabled={refreshing}
@@ -145,6 +161,16 @@ export function TopBar({
           >
             <RefreshCw size={14} className={refreshing ? 'spin' : ''} />
             <span className="sync-label">{refreshing ? 'Syncing…' : 'Sync'}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-icon"
+            onClick={onOpenSettings}
+            title="Settings & Backup (,)"
+            aria-label="Open settings and backup"
+          >
+            <Settings size={15} />
           </button>
 
           <button

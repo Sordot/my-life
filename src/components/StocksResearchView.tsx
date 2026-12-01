@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -10,10 +10,12 @@ import {
   FileSearch,
   FileText,
   GitBranch,
+  Layers,
   Loader2,
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   Sparkles,
   Trash2,
   TrendingDown,
@@ -22,8 +24,10 @@ import {
 import type {
   EnrichedSupplyChainEdge,
   ResearchPayload,
+  SecDiscoveredSupplier,
   StockWithQuote,
   SupplyChainDependency,
+  SupplyChainEdge,
 } from '../../shared/types';
 import { api } from '../api';
 import {
@@ -35,8 +39,35 @@ import {
 
 interface StocksResearchViewProps {
   stocks: StockWithQuote[];
+  supplyChainEdges?: SupplyChainEdge[];
   initialSymbol?: string;
   onFollowTicker: (symbol: string, name?: string) => Promise<void>;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function HighlightedExcerpt({ text, keywords }: { text: string; keywords: string[] }) {
+  const cleanKws = keywords.filter((k) => k.trim().length >= 3);
+  if (cleanKws.length === 0) return <p className="splc-excerpt-text">{text}</p>;
+
+  const pattern = new RegExp(`(${cleanKws.map(escapeRegExp).join('|')})`, 'gi');
+  const parts = text.split(pattern);
+
+  return (
+    <p className="splc-excerpt-text">
+      {parts.map((part, idx) =>
+        idx % 2 === 1 ? (
+          <mark key={idx} className="splc-mark">
+            {part}
+          </mark>
+        ) : (
+          <Fragment key={idx}>{part}</Fragment>
+        )
+      )}
+    </p>
+  );
 }
 
 interface EdgeDraft {
@@ -91,6 +122,7 @@ function FiftyTwoWeekBar({
 
 export function StocksResearchView({
   stocks,
+  supplyChainEdges = [],
   initialSymbol,
   onFollowTicker,
 }: StocksResearchViewProps) {
@@ -105,10 +137,47 @@ export function StocksResearchView({
   const [scanFilter, setScanFilter] = useState<'all' | 'upstream' | 'downstream'>('all');
   const [draft, setDraft] = useState<EdgeDraft | null>(null);
   const [savingEdge, setSavingEdge] = useState(false);
+  const [promotingId, setPromotingId] = useState<string | null>(null);
   const [followingSymbol, setFollowingSymbol] = useState<string | null>(null);
   const [expandedCitations, setExpandedCitations] = useState<Record<string, boolean>>({});
 
-  const trackedSymbols = new Set(stocks.map((s) => s.symbol.toUpperCase()));
+  const trackedSymbols = useMemo(
+    () => new Set(stocks.map((s) => s.symbol.toUpperCase())),
+    [stocks]
+  );
+
+  const mappedUpstreamKeys = useMemo(() => {
+    const symbols = new Set<string>();
+    const names = new Set<string>();
+    for (const e of data?.upstream ?? []) {
+      if (e.supplierSymbol) symbols.add(e.supplierSymbol.toUpperCase());
+      names.add(e.supplierName.trim().toLowerCase());
+    }
+    return { symbols, names };
+  }, [data?.upstream]);
+
+  // Compute cross-portfolio supply-chain overlap for every counterpart entity
+  const portfolioOverlapByEntity = useMemo(() => {
+    const map = new Map<string, string[]>();
+    const focalUpper = symbol.toUpperCase();
+
+    for (const edge of supplyChainEdges) {
+      const supSym = edge.supplierSymbol?.toUpperCase();
+      const custSym = edge.customerSymbol?.toUpperCase();
+
+      if (supSym && custSym && trackedSymbols.has(custSym) && custSym !== focalUpper) {
+        const list = map.get(supSym) ?? [];
+        if (!list.includes(custSym)) list.push(custSym);
+        map.set(supSym, list);
+      }
+      if (custSym && supSym && trackedSymbols.has(supSym) && supSym !== focalUpper) {
+        const list = map.get(custSym) ?? [];
+        if (!list.includes(supSym)) list.push(supSym);
+        map.set(custSym, list);
+      }
+    }
+    return map;
+  }, [supplyChainEdges, trackedSymbols, symbol]);
 
   useEffect(() => {
     if (initialSymbol && initialSymbol.toUpperCase() !== symbol.toUpperCase()) {
@@ -247,7 +316,7 @@ export function StocksResearchView({
 
   const handleQuickPromote = async (
     side: 'upstream' | 'downstream',
-    entity: { name: string; symbol: string },
+    entity: { name: string; symbol?: string; roleHint?: string },
     citation?: string
   ) => {
     if (!data) return;
@@ -262,7 +331,9 @@ export function StocksResearchView({
         supplierSymbol: isUp ? entity.symbol : symbol,
         customerName: isUp ? focalName : entity.name,
         customerSymbol: isUp ? symbol : entity.symbol,
-        role: isUp ? 'Disclosed Supplier / Partner' : 'Disclosed Customer / Partner',
+        role:
+          entity.roleHint ||
+          (isUp ? 'Disclosed Supplier / Partner' : 'Disclosed Customer / Partner'),
         dependency: 'medium',
         citation,
         filingDate: data.scan?.filingDate ?? data.profile.latest10KDate,
@@ -272,6 +343,32 @@ export function StocksResearchView({
       setError(err instanceof Error ? err.message : 'Failed to add entity.');
     } finally {
       setSavingEdge(false);
+    }
+  };
+
+  const handlePromoteDiscoveredSupplier = async (sup: SecDiscoveredSupplier) => {
+    if (!data) return;
+    setPromotingId(sup.id);
+    setError(null);
+    try {
+      const focalName = data.profile.name || symbol;
+      const res = await api.addSupplyChainEdge({
+        focalSymbol: symbol,
+        supplierName: sup.name,
+        supplierSymbol: sup.symbol,
+        customerName: focalName,
+        customerSymbol: symbol,
+        role: sup.role,
+        dependency: sup.dependencyHint,
+        exposure: sup.exposureHint,
+        citation: sup.quote,
+        filingDate: sup.filingDate,
+      });
+      if (res.research) setData(res.research);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add discovered supplier.');
+    } finally {
+      setPromotingId(null);
     }
   };
 
@@ -352,6 +449,16 @@ export function StocksResearchView({
           {edge.exposure && (
             <span className="badge badge-aqua" style={{ fontSize: '0.68rem' }}>
               {edge.exposure}
+            </span>
+          )}
+          {entitySymbol && (portfolioOverlapByEntity.get(entitySymbol.toUpperCase())?.length ?? 0) > 0 && (
+            <span
+              className="badge badge-attention"
+              style={{ fontSize: '0.68rem' }}
+              title="Shared supply-chain exposure with other stocks in your portfolio"
+            >
+              <Layers size={10} />
+              Also linked: {portfolioOverlapByEntity.get(entitySymbol.toUpperCase())!.join(', ')}
             </span>
           )}
         </div>
@@ -615,11 +722,15 @@ export function StocksResearchView({
       )}
 
       {loading && !data ? (
-        <div className="glass-card module-card" style={{ padding: 48, textAlign: 'center' }}>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, color: 'var(--text-secondary)' }}>
-            <Loader2 size={18} className="spin" />
-            Loading SEC EDGAR profile and live quotes for {symbol}…
-          </div>
+        <div className="splc-grid" aria-busy="true" aria-label="Loading company research">
+          {[0, 1, 2].map((col) => (
+            <div key={col} className="glass-card splc-col">
+              <div className="skeleton-line" style={{ width: '42%', height: 12 }} />
+              <div className="skeleton-line" style={{ width: '68%', height: 22 }} />
+              <div className="skeleton-block" style={{ height: col === 1 ? 120 : 88 }} />
+              <div className="skeleton-block" style={{ height: 74 }} />
+            </div>
+          ))}
         </div>
       ) : (
         <>
@@ -652,9 +763,26 @@ export function StocksResearchView({
                 <div className="empty-calm" style={{ padding: '22px 14px' }}>
                   <div style={{ fontWeight: 600, fontSize: '0.84rem' }}>No suppliers mapped yet</div>
                   <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                    Add a supplier manually or run the SEC 10-K Scanner below to promote mentioned
-                    vendors with one click.
+                    Add a supplier manually or run SEC Supplier Discovery to pull verified upstream
+                    vendors from official 10-K / 20-F filings.
                   </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ marginTop: 6 }}
+                    disabled={scanning}
+                    onClick={() => void handleScan10K(Boolean(data?.scan))}
+                  >
+                    {scanning ? (
+                      <>
+                        <Loader2 size={13} className="spin" /> Discovering…
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles size={13} /> {data?.scan ? 'Refresh Discovery' : 'Discover via SEC'}
+                      </>
+                    )}
+                  </button>
                 </div>
               ) : (
                 <div className="splc-edge-list">
@@ -850,11 +978,13 @@ export function StocksResearchView({
                   <FileSearch size={18} />
                 </div>
                 <div>
-                  <h3 className="section-title">Guided SEC 10-K Supply Chain Scanner</h3>
+                  <h3 className="section-title">SEC 10-K &amp; Reverse-Filing Supplier Discovery</h3>
                   <div className="section-subtitle">
                     {data?.scan
-                      ? `Scanned ${data.scan.companyName} filing (${data.scan.filingDate}) · ${data.scan.excerpts.length} supply-chain disclosures found`
-                      : `Extracts real supplier dependency & customer concentration disclosures directly from ${symbol}'s latest SEC 10-K`}
+                      ? `Scanned ${data.scan.companyName} (${data.scan.filingDate}) · ${
+                          data.scan.discoveredSuppliers?.length ?? 0
+                        } upstream suppliers discovered · ${data.scan.excerpts.length} excerpts`
+                      : `Combines ${symbol}'s latest 10-K with reverse SEC EDGAR search across suppliers' own filings`}
                   </div>
                 </div>
               </div>
@@ -868,7 +998,7 @@ export function StocksResearchView({
                     onClick={() => void handleScan10K(true)}
                   >
                     <RefreshCw size={13} className={scanning ? 'spin' : ''} />
-                    {scanning ? 'Scanning 10-K…' : 'Re-scan 10-K'}
+                    {scanning ? 'Discovering Suppliers…' : 'Re-scan SEC'}
                   </button>
                 ) : (
                   <button
@@ -879,11 +1009,11 @@ export function StocksResearchView({
                   >
                     {scanning ? (
                       <>
-                        <Loader2 size={14} className="spin" /> Scanning SEC 10-K…
+                        <Loader2 size={14} className="spin" /> Discovering Suppliers…
                       </>
                     ) : (
                       <>
-                        <Sparkles size={14} /> Scan Latest 10-K
+                        <Sparkles size={14} /> Discover Suppliers &amp; Scan 10-K
                       </>
                     )}
                   </button>
@@ -895,33 +1025,197 @@ export function StocksResearchView({
               <div className="empty-calm">
                 <FileSearch size={24} style={{ color: 'var(--accent-aqua)' }} />
                 <div style={{ fontWeight: 600 }}>
-                  Ready to scan {profile?.name ?? symbol}&apos;s latest official SEC filing
+                  Ready to discover {profile?.name ?? symbol}&apos;s upstream suppliers from SEC EDGAR
                 </div>
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', maxWidth: 540 }}>
-                  Fetches the 10-K / 20-F from SEC EDGAR (zero API keys), highlights sole-source
-                  supplier &amp; &gt;10% customer disclosures, and detects public companies for
-                  one-click promotion into your Upstream or Downstream map.
+                <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', maxWidth: 580 }}>
+                  Runs two zero-key SEC engines: (1) reverse-searches other public companies&apos;
+                  10-K / 20-F filings that disclose {symbol} as a major revenue customer, and (2)
+                  scans {symbol}&apos;s own latest 10-K for named US &amp; international suppliers.
                 </div>
               </div>
             ) : (
               <>
-                {/* Detected Public Companies Quick-Promote Strip */}
+                {/* Discovered Upstream Suppliers (Reverse 10-K + Focal 10-K) */}
+                {(data.scan.discoveredSuppliers?.length ?? 0) > 0 && (
+                  <div className="splc-discovered-section">
+                    <div className="splc-discovered-head">
+                      <div>
+                        <span className="weather-section-label">
+                          Discovered Upstream Suppliers ({data.scan.discoveredSuppliers!.length})
+                        </span>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                          {
+                            data.scan.discoveredSuppliers!.filter(
+                              (s) => s.evidenceSource === 'reverse_10k'
+                            ).length
+                          }{' '}
+                          verified in supplier&apos;s own 10-K/20-F ·{' '}
+                          {
+                            data.scan.discoveredSuppliers!.filter(
+                              (s) => s.evidenceSource === 'focal_10k'
+                            ).length
+                          }{' '}
+                          named in {symbol}&apos;s 10-K
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="splc-discovered-grid">
+                      {data.scan.discoveredSuppliers!.map((sup) => {
+                        const isReverse = sup.evidenceSource === 'reverse_10k';
+                        const isMapped =
+                          (sup.symbol
+                            ? mappedUpstreamKeys.symbols.has(sup.symbol.toUpperCase())
+                            : false) ||
+                          mappedUpstreamKeys.names.has(sup.name.trim().toLowerCase());
+
+                        return (
+                          <article
+                            key={sup.id}
+                            className={`splc-supplier-card ${isReverse ? 'reverse-verified' : ''}`}
+                          >
+                            <div className="splc-edge-head">
+                              <div style={{ minWidth: 0 }}>
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    flexWrap: 'wrap',
+                                  }}
+                                >
+                                  {sup.symbol ? (
+                                    <button
+                                      type="button"
+                                      className="splc-ticker-btn"
+                                      onClick={() => pivotToTicker(sup.symbol!)}
+                                      title={`Pivot research to ${sup.symbol}`}
+                                    >
+                                      {sup.symbol}
+                                    </button>
+                                  ) : (
+                                    <span
+                                      className="badge badge-neutral"
+                                      style={{ fontSize: '0.66rem' }}
+                                    >
+                                      <Building2 size={10} /> Intl / Private
+                                    </span>
+                                  )}
+                                  <strong style={{ fontSize: '0.88rem', lineHeight: 1.25 }}>
+                                    {sup.name}
+                                  </strong>
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: '0.74rem',
+                                    color: 'var(--text-muted)',
+                                    marginTop: 2,
+                                  }}
+                                >
+                                  {sup.role}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              {isReverse ? (
+                                <span className="badge badge-positive" style={{ fontSize: '0.67rem' }}>
+                                  <ShieldCheck size={11} /> Verified in Supplier&apos;s 10-K
+                                </span>
+                              ) : (
+                                <span className="badge badge-aqua" style={{ fontSize: '0.67rem' }}>
+                                  <FileText size={10} /> Named in {symbol} 10-K
+                                </span>
+                              )}
+
+                              {sup.exposureHint && (
+                                <span className="badge badge-attention" style={{ fontSize: '0.67rem' }}>
+                                  {sup.exposureHint}
+                                </span>
+                              )}
+
+                              {sup.dependencyHint === 'high' && (
+                                <span className="badge badge-urgent" style={{ fontSize: '0.67rem' }}>
+                                  High Dependency
+                                </span>
+                              )}
+                            </div>
+
+                            <p className="splc-supplier-quote">&ldquo;{sup.quote}&rdquo;</p>
+
+                            <div className="splc-supplier-footer">
+                              <a
+                                href={sup.filingUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="feed-link"
+                                style={{ fontSize: '0.72rem' }}
+                              >
+                                SEC Filing ({sup.filingDate}) <ArrowUpRight size={11} />
+                              </a>
+
+                              {isMapped ? (
+                                <span className="badge badge-eco" style={{ fontSize: '0.7rem' }}>
+                                  <Check size={11} /> Mapped
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  style={{ padding: '4px 10px', fontSize: '0.72rem' }}
+                                  disabled={promotingId === sup.id || savingEdge}
+                                  onClick={() => void handlePromoteDiscoveredSupplier(sup)}
+                                >
+                                  {promotingId === sup.id ? (
+                                    'Adding…'
+                                  ) : (
+                                    <>
+                                      <Plus size={11} /> Add to Upstream
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Detected Companies Quick-Promote Strip */}
                 {data.scan.detectedEntities.length > 0 && (
                   <div className="splc-detected-bar">
                     <span className="weather-section-label">
-                      Detected public companies in 10-K disclosures:
+                      Companies mentioned in {symbol}&apos;s 10-K disclosures:
                     </span>
                     <div className="splc-detected-chips">
                       {data.scan.detectedEntities.map((ent) => (
-                        <div key={ent.symbol} className="splc-detected-chip">
-                          <button
-                            type="button"
-                            className="splc-ticker-btn"
-                            onClick={() => pivotToTicker(ent.symbol)}
-                            title={`Pivot to ${ent.name}`}
-                          >
-                            {ent.symbol}
-                          </button>
+                        <div key={ent.symbol ?? ent.name} className="splc-detected-chip">
+                          {ent.symbol ? (
+                            <button
+                              type="button"
+                              className="splc-ticker-btn"
+                              onClick={() => pivotToTicker(ent.symbol!)}
+                              title={`Pivot to ${ent.name}`}
+                            >
+                              {ent.symbol}
+                            </button>
+                          ) : (
+                            <span
+                              className="badge badge-neutral"
+                              style={{ fontSize: '0.65rem', padding: '1px 6px' }}
+                            >
+                              <Building2 size={9} /> Intl
+                            </span>
+                          )}
                           <span style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
                             {ent.name}
                           </span>
@@ -1013,12 +1307,12 @@ export function StocksResearchView({
                           </div>
                         </div>
 
-                        <p className="splc-excerpt-text">{ex.text}</p>
+                        <HighlightedExcerpt text={ex.text} keywords={ex.matchedKeywords} />
 
                         <div className="splc-excerpt-actions">
                           {ex.detectedEntities.map((ent) => (
                             <span
-                              key={ent.symbol}
+                              key={ent.symbol ?? ent.name}
                               style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
                             >
                               <button
@@ -1031,7 +1325,7 @@ export function StocksResearchView({
                                 }
                               >
                                 <Plus size={11} />
-                                {ent.symbol} as{' '}
+                                {ent.symbol ?? ent.name} as{' '}
                                 {ex.direction === 'upstream' ? 'Supplier' : 'Customer'}
                               </button>
                             </span>

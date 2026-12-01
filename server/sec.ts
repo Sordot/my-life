@@ -1,19 +1,29 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   CompanyResearchProfile,
   SecDetectedEntity,
+  SecDiscoveredSupplier,
   SecScanExcerpt,
   SecScanResult,
+  SupplyChainDependency,
 } from '../shared/types.js';
 import { getFiftyTwoWeekRange, getQuoteForSymbol } from './quotes.js';
 
-const SEC_CACHE_DIR = path.resolve(process.cwd(), 'data', 'sec-cache');
+const IS_SERVERLESS = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const SEC_CACHE_DIR = IS_SERVERLESS
+  ? path.join(os.tmpdir(), 'my-life-sec-cache')
+  : path.resolve(process.cwd(), 'data', 'sec-cache');
 const TICKERS_CACHE_FILE = path.join(SEC_CACHE_DIR, 'company_tickers.json');
 const SEC_HEADERS = {
-  'User-Agent': 'MyLifeDashboard/1.0 (personal-research-app@localhost)',
+  'User-Agent': 'MyLifeResearchApp/1.0 (contact@mylife-research.org)',
   Accept: 'application/json, text/html, */*',
 };
+
+const SCANNER_VERSION = 6;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 interface SecTickerRecord {
   cik_str: number;
@@ -21,9 +31,18 @@ interface SecTickerRecord {
   title: string;
 }
 
+interface NameMatcher {
+  phrase: string;
+  regex: RegExp;
+  ticker?: string;
+  title: string;
+  roleHint?: string;
+}
+
 interface SecCompanyIndex {
-  byTicker: Map<string, { cik10: string; cikNum: string; ticker: string; title: string }>;
-  nameMatchers: Array<{ phrase: string; regex: RegExp; ticker: string; title: string }>;
+  byTicker: Map<string, { cik10: string; cikNum: string; ticker: string; title: string; rank: number }>;
+  byCik10: Map<string, { cik10: string; cikNum: string; ticker: string; title: string; rank: number }>;
+  nameMatchers: NameMatcher[];
   loadedAt: number;
 }
 
@@ -53,34 +72,125 @@ const submissionCache = new Map<string, SecSubmissionInfo>();
 const fundamentalsCache = new Map<string, SecFundamentals>();
 const CACHE_6H_MS = 6 * 60 * 60 * 1000;
 
-// Curated well-known supply-chain brands/aliases that often appear in 10-Ks under short names
-const WELL_KNOWN_ALIASES: Array<{ phrase: string; ticker: string; title: string }> = [
-  { phrase: 'Taiwan Semiconductor', ticker: 'TSM', title: 'Taiwan Semiconductor Manufacturing' },
-  { phrase: 'TSMC', ticker: 'TSM', title: 'Taiwan Semiconductor Manufacturing' },
-  { phrase: 'ASML', ticker: 'ASML', title: 'ASML Holding' },
-  { phrase: 'NVIDIA', ticker: 'NVDA', title: 'NVIDIA Corp.' },
-  { phrase: 'AMD', ticker: 'AMD', title: 'Advanced Micro Devices' },
-  { phrase: 'Advanced Micro Devices', ticker: 'AMD', title: 'Advanced Micro Devices' },
-  { phrase: 'Intel', ticker: 'INTC', title: 'Intel Corp.' },
-  { phrase: 'Qualcomm', ticker: 'QCOM', title: 'Qualcomm Inc.' },
-  { phrase: 'Broadcom', ticker: 'AVGO', title: 'Broadcom Inc.' },
-  { phrase: 'Micron', ticker: 'MU', title: 'Micron Technology' },
-  { phrase: 'Applied Materials', ticker: 'AMAT', title: 'Applied Materials' },
-  { phrase: 'Lam Research', ticker: 'LRCX', title: 'Lam Research' },
-  { phrase: 'Texas Instruments', ticker: 'TXN', title: 'Texas Instruments' },
-  { phrase: 'Corning', ticker: 'GLW', title: 'Corning Inc.' },
-  { phrase: 'Skyworks', ticker: 'SWKS', title: 'Skyworks Solutions' },
-  { phrase: 'Qorvo', ticker: 'QRVO', title: 'Qorvo Inc.' },
-  { phrase: 'Amphenol', ticker: 'APH', title: 'Amphenol Corp.' },
-  { phrase: 'TE Connectivity', ticker: 'TEL', title: 'TE Connectivity' },
-  { phrase: 'Flex Ltd', ticker: 'FLEX', title: 'Flex Ltd.' },
-  { phrase: 'Jabil', ticker: 'JBL', title: 'Jabil Inc.' },
-  { phrase: 'Celestica', ticker: 'CLS', title: 'Celestica Inc.' },
-  { phrase: 'Super Micro', ticker: 'SMCI', title: 'Super Micro Computer' },
-  { phrase: 'Supermicro', ticker: 'SMCI', title: 'Super Micro Computer' },
+// High-precision dictionary of public + major foreign/private upstream suppliers frequently named in 10-Ks
+const WELL_KNOWN_ALIASES: Array<{ phrase: string; ticker?: string; title: string; roleHint?: string }> = [
+  // Foundries, OSAT, Packaging, Memory & Semi Equipment
+  { phrase: 'Taiwan Semiconductor', ticker: 'TSM', title: 'Taiwan Semiconductor Manufacturing', roleHint: 'Foundry / Wafer Fab' },
+  { phrase: 'TSMC', ticker: 'TSM', title: 'Taiwan Semiconductor Manufacturing', roleHint: 'Foundry / Wafer Fab' },
+  { phrase: 'SK hynix', title: 'SK hynix Inc.', roleHint: 'Memory / HBM Supplier' },
+  { phrase: 'Samsung Electronics', title: 'Samsung Electronics Co.', roleHint: 'Memory / Foundry / Display' },
+  { phrase: 'Samsung Foundry', title: 'Samsung Electronics Co.', roleHint: 'Foundry / Wafer Fab' },
+  { phrase: 'Samsung Display', title: 'Samsung Display Co.', roleHint: 'OLED / Display Supplier' },
+  { phrase: 'LG Display', ticker: 'LPL', title: 'LG Display Co.', roleHint: 'Display Supplier' },
+  { phrase: 'LG Energy Solution', title: 'LG Energy Solution', roleHint: 'Battery Cell Supplier' },
+  { phrase: 'CATL', title: 'Contemporary Amperex Technology (CATL)', roleHint: 'Battery Cell Supplier' },
+  { phrase: 'Contemporary Amperex', title: 'Contemporary Amperex Technology (CATL)', roleHint: 'Battery Cell Supplier' },
+  { phrase: 'Panasonic', title: 'Panasonic Holdings', roleHint: 'Battery / Electronics Supplier' },
+  { phrase: 'Foxconn', title: 'Foxconn (Hon Hai Precision)', roleHint: 'Contract Manufacturer / Assembly' },
+  { phrase: 'Hon Hai', title: 'Foxconn (Hon Hai Precision)', roleHint: 'Contract Manufacturer / Assembly' },
+  { phrase: 'Pegatron', title: 'Pegatron Corp.', roleHint: 'Contract Manufacturer / ODM' },
+  { phrase: 'Quanta Computer', title: 'Quanta Computer Inc.', roleHint: 'Server / ODM Manufacturer' },
+  { phrase: 'Wistron', title: 'Wistron Corp.', roleHint: 'Contract Manufacturer / ODM' },
+  { phrase: 'Wiwynn', title: 'Wiwynn Corp.', roleHint: 'Server Infrastructure ODM' },
+  { phrase: 'Compal', title: 'Compal Electronics', roleHint: 'Contract Manufacturer / ODM' },
+  { phrase: 'Luxshare', title: 'Luxshare Precision', roleHint: 'Components & Assembly' },
+  { phrase: 'BYD Electronic', title: 'BYD Electronic', roleHint: 'Components & Assembly' },
+  { phrase: 'ASE Technology', ticker: 'ASX', title: 'ASE Technology Holding', roleHint: 'Packaging & Testing (OSAT)' },
+  { phrase: 'Siliconware', ticker: 'ASX', title: 'Siliconware Precision (ASE)', roleHint: 'Packaging & Testing (OSAT)' },
+  { phrase: 'Amkor', ticker: 'AMKR', title: 'Amkor Technology', roleHint: 'Packaging & Testing (OSAT)' },
+  { phrase: 'King Yuan Electronics', title: 'King Yuan Electronics (KYEC)', roleHint: 'Semiconductor Testing (OSAT)' },
+  { phrase: 'Ibiden', title: 'Ibiden Co.', roleHint: 'IC Substrates Supplier' },
+  { phrase: 'Unimicron', title: 'Unimicron Technology', roleHint: 'IC Substrates / PCB Supplier' },
+  { phrase: 'ASML', ticker: 'ASML', title: 'ASML Holding', roleHint: 'Lithography Equipment' },
+  { phrase: 'Tokyo Electron', title: 'Tokyo Electron Ltd.', roleHint: 'Wafer Fab Equipment' },
+  { phrase: 'Advantest', title: 'Advantest Corp.', roleHint: 'Semiconductor Test Equipment' },
+  { phrase: 'Applied Materials', ticker: 'AMAT', title: 'Applied Materials', roleHint: 'Wafer Fab Equipment' },
+  { phrase: 'Lam Research', ticker: 'LRCX', title: 'Lam Research', roleHint: 'Etch & Deposition Equipment' },
+  { phrase: 'KLA Corporation', ticker: 'KLAC', title: 'KLA Corp.', roleHint: 'Process Control Equipment' },
+  { phrase: 'Teradyne', ticker: 'TER', title: 'Teradyne Inc.', roleHint: 'Automated Test Equipment' },
+  { phrase: 'Entegris', ticker: 'ENTG', title: 'Entegris Inc.', roleHint: 'Specialty Semiconductor Materials' },
+  { phrase: 'Onto Innovation', ticker: 'ONTO', title: 'Onto Innovation', roleHint: 'Inspection & Metrology' },
+  { phrase: 'Camtek', ticker: 'CAMT', title: 'Camtek Ltd.', roleHint: 'Packaging Inspection' },
+  { phrase: 'GlobalFoundries', ticker: 'GFS', title: 'GlobalFoundries', roleHint: 'Foundry / Wafer Fab' },
+  { phrase: 'United Microelectronics', ticker: 'UMC', title: 'United Microelectronics (UMC)', roleHint: 'Foundry / Wafer Fab' },
+  { phrase: 'Micron', ticker: 'MU', title: 'Micron Technology', roleHint: 'Memory / HBM / DRAM' },
+  { phrase: 'Western Digital', ticker: 'WDC', title: 'Western Digital', roleHint: 'Storage / NAND' },
+  { phrase: 'Seagate', ticker: 'STX', title: 'Seagate Technology', roleHint: 'Storage / HDD' },
+  { phrase: 'Arm Holdings', ticker: 'ARM', title: 'Arm Holdings', roleHint: 'Chip Architecture / IP Licensing' },
+  { phrase: 'Synopsys', ticker: 'SNPS', title: 'Synopsys Inc.', roleHint: 'EDA Design Software & IP' },
+  { phrase: 'Cadence Design', ticker: 'CDNS', title: 'Cadence Design Systems', roleHint: 'EDA Design Software & IP' },
+
+  // Components, Photonics, Power, Connectivity, EMS
+  { phrase: 'NVIDIA', ticker: 'NVDA', title: 'NVIDIA Corp.', roleHint: 'AI / GPU Silicon' },
+  { phrase: 'AMD', ticker: 'AMD', title: 'Advanced Micro Devices', roleHint: 'CPU / GPU Silicon' },
+  { phrase: 'Advanced Micro Devices', ticker: 'AMD', title: 'Advanced Micro Devices', roleHint: 'CPU / GPU Silicon' },
+  { phrase: 'Intel', ticker: 'INTC', title: 'Intel Corp.', roleHint: 'CPU / Foundry' },
+  { phrase: 'Qualcomm', ticker: 'QCOM', title: 'Qualcomm Inc.', roleHint: 'Modem / Wireless Silicon' },
+  { phrase: 'Broadcom', ticker: 'AVGO', title: 'Broadcom Inc.', roleHint: 'Custom ASIC / Networking Silicon' },
+  { phrase: 'Marvell', ticker: 'MRVL', title: 'Marvell Technology', roleHint: 'Data Infrastructure Silicon' },
+  { phrase: 'Texas Instruments', ticker: 'TXN', title: 'Texas Instruments', roleHint: 'Analog & Embedded Chips' },
+  { phrase: 'Analog Devices', ticker: 'ADI', title: 'Analog Devices', roleHint: 'Analog Semiconductors' },
+  { phrase: 'NXP Semiconductors', ticker: 'NXPI', title: 'NXP Semiconductors', roleHint: 'Auto / Embedded Chips' },
+  { phrase: 'STMicroelectronics', ticker: 'STM', title: 'STMicroelectronics', roleHint: 'Sensors / Power Silicon' },
+  { phrase: 'ON Semiconductor', ticker: 'ON', title: 'ON Semiconductor', roleHint: 'SiC / Power Semiconductors' },
+  { phrase: 'Monolithic Power', ticker: 'MPWR', title: 'Monolithic Power Systems', roleHint: 'Power Management ICs' },
+  { phrase: 'Cirrus Logic', ticker: 'CRUS', title: 'Cirrus Logic', roleHint: 'Audio / Mixed-Signal ICs' },
+  { phrase: 'Skyworks', ticker: 'SWKS', title: 'Skyworks Solutions', roleHint: 'RF Semiconductors' },
+  { phrase: 'Qorvo', ticker: 'QRVO', title: 'Qorvo Inc.', roleHint: 'RF Front-End Chips' },
+  { phrase: 'Coherent Corp', ticker: 'COHR', title: 'Coherent Corp.', roleHint: 'Optical Transceivers / Lasers' },
+  { phrase: 'Lumentum', ticker: 'LITE', title: 'Lumentum Holdings', roleHint: 'Optical / Photonic Components' },
+  { phrase: 'Fabrinet', ticker: 'FN', title: 'Fabrinet', roleHint: 'Optical Packaging / EMS' },
+  { phrase: 'Corning', ticker: 'GLW', title: 'Corning Inc.', roleHint: 'Specialty Glass / Fiber' },
+  { phrase: 'Amphenol', ticker: 'APH', title: 'Amphenol Corp.', roleHint: 'Interconnects & Cables' },
+  { phrase: 'TE Connectivity', ticker: 'TEL', title: 'TE Connectivity', roleHint: 'Connectors & Sensors' },
+  { phrase: 'Vertiv', ticker: 'VRT', title: 'Vertiv Holdings', roleHint: 'Data Center Cooling & Power' },
+  { phrase: 'Eaton', ticker: 'ETN', title: 'Eaton Corp.', roleHint: 'Electrical Power Systems' },
+  { phrase: 'Flex Ltd', ticker: 'FLEX', title: 'Flex Ltd.', roleHint: 'Contract Manufacturing (EMS)' },
+  { phrase: 'Jabil', ticker: 'JBL', title: 'Jabil Inc.', roleHint: 'Contract Manufacturing (EMS)' },
+  { phrase: 'Celestica', ticker: 'CLS', title: 'Celestica Inc.', roleHint: 'Hardware / EMS Manufacturing' },
+  { phrase: 'Sanmina', ticker: 'SANM', title: 'Sanmina Corp.', roleHint: 'Electronics Manufacturing (EMS)' },
+  { phrase: 'Super Micro', ticker: 'SMCI', title: 'Super Micro Computer', roleHint: 'Server Rack Systems' },
+  { phrase: 'Supermicro', ticker: 'SMCI', title: 'Super Micro Computer', roleHint: 'Server Rack Systems' },
+
+  // Cloud, Data Centers, Enterprise Software & Payments
+  { phrase: 'Amazon Web Services', ticker: 'AMZN', title: 'Amazon Web Services (AMZN)', roleHint: 'Cloud Infrastructure' },
+  { phrase: 'AWS', ticker: 'AMZN', title: 'Amazon Web Services (AMZN)', roleHint: 'Cloud Infrastructure' },
+  { phrase: 'Google Cloud', ticker: 'GOOGL', title: 'Google Cloud (GOOGL)', roleHint: 'Cloud Infrastructure' },
+  { phrase: 'Microsoft Azure', ticker: 'MSFT', title: 'Microsoft Azure (MSFT)', roleHint: 'Cloud Infrastructure' },
+  { phrase: 'Oracle Cloud', ticker: 'ORCL', title: 'Oracle Cloud (ORCL)', roleHint: 'Cloud Infrastructure' },
+  { phrase: 'Equinix', ticker: 'EQIX', title: 'Equinix Inc.', roleHint: 'Data Center Colocation' },
+  { phrase: 'Digital Realty', ticker: 'DLR', title: 'Digital Realty Trust', roleHint: 'Data Center Colocation' },
+  { phrase: 'Cloudflare', ticker: 'NET', title: 'Cloudflare Inc.', roleHint: 'CDN & Edge Security' },
+  { phrase: 'Akamai', ticker: 'AKAM', title: 'Akamai Technologies', roleHint: 'CDN & Edge Delivery' },
+  { phrase: 'Twilio', ticker: 'TWLO', title: 'Twilio Inc.', roleHint: 'Communications API' },
+  { phrase: 'Stripe', title: 'Stripe Inc.', roleHint: 'Payment Processing' },
+  { phrase: 'Adyen', title: 'Adyen N.V.', roleHint: 'Payment Processing' },
+  { phrase: 'Visa', ticker: 'V', title: 'Visa Inc.', roleHint: 'Payment Network' },
+  { phrase: 'Mastercard', ticker: 'MA', title: 'Mastercard Inc.', roleHint: 'Payment Network' },
+
+  // Auto, Aero, Materials, Logistics & Healthcare Supply
+  { phrase: 'Bosch', title: 'Robert Bosch GmbH', roleHint: 'Automotive / Industrial Supplier' },
+  { phrase: 'Denso', title: 'DENSO Corp.', roleHint: 'Automotive Systems Supplier' },
+  { phrase: 'Magna International', ticker: 'MGA', title: 'Magna International', roleHint: 'Automotive Tier-1 Supplier' },
+  { phrase: 'Aptiv', ticker: 'APTV', title: 'Aptiv PLC', roleHint: 'Vehicle Electrical Architecture' },
+  { phrase: 'BorgWarner', ticker: 'BWA', title: 'BorgWarner Inc.', roleHint: 'Powertrain Components' },
+  { phrase: 'Autoliv', ticker: 'ALV', title: 'Autoliv Inc.', roleHint: 'Automotive Safety Systems' },
+  { phrase: 'Howmet Aerospace', ticker: 'HWM', title: 'Howmet Aerospace', roleHint: 'Aerospace Engine / Airframe Parts' },
+  { phrase: 'Hexcel', ticker: 'HXL', title: 'Hexcel Corp.', roleHint: 'Carbon Fiber Composites' },
+  { phrase: 'Safran', title: 'Safran S.A.', roleHint: 'Aerospace Engines & Equipment' },
+  { phrase: 'MP Materials', ticker: 'MP', title: 'MP Materials Corp.', roleHint: 'Rare Earth Materials' },
+  { phrase: 'Albemarle', ticker: 'ALB', title: 'Albemarle Corp.', roleHint: 'Lithium / Battery Materials' },
+  { phrase: 'Linde', ticker: 'LIN', title: 'Linde plc', roleHint: 'Industrial Gases' },
+  { phrase: 'Air Products', ticker: 'APD', title: 'Air Products & Chemicals', roleHint: 'Industrial Gases' },
+  { phrase: 'UPS', ticker: 'UPS', title: 'United Parcel Service', roleHint: 'Logistics & Fulfillment' },
+  { phrase: 'FedEx', ticker: 'FDX', title: 'FedEx Corp.', roleHint: 'Logistics & Fulfillment' },
+  { phrase: 'Thermo Fisher', ticker: 'TMO', title: 'Thermo Fisher Scientific', roleHint: 'Biopharma / Lab Supply' },
+  { phrase: 'West Pharmaceutical', ticker: 'WST', title: 'West Pharmaceutical Services', roleHint: 'Injectable Packaging' },
+  { phrase: 'Lonza', title: 'Lonza Group', roleHint: 'Biologics CDMO' },
+
+  // Major Hyperscalers, OEMs, Retailers & Carriers (Often Downstream or Strategic Partners)
   { phrase: 'Microsoft', ticker: 'MSFT', title: 'Microsoft Corp.' },
   { phrase: 'Amazon', ticker: 'AMZN', title: 'Amazon.com Inc.' },
-  { phrase: 'AWS', ticker: 'AMZN', title: 'Amazon.com Inc.' },
   { phrase: 'Alphabet', ticker: 'GOOGL', title: 'Alphabet Inc.' },
   { phrase: 'Google', ticker: 'GOOGL', title: 'Alphabet Inc.' },
   { phrase: 'Meta Platforms', ticker: 'META', title: 'Meta Platforms Inc.' },
@@ -95,56 +205,57 @@ const WELL_KNOWN_ALIASES: Array<{ phrase: string; ticker: string; title: string 
   { phrase: 'Best Buy', ticker: 'BBY', title: 'Best Buy Co.' },
   { phrase: 'Home Depot', ticker: 'HD', title: 'The Home Depot' },
   { phrase: 'Target Corporation', ticker: 'TGT', title: 'Target Corp.' },
-  { phrase: 'Kroger', ticker: 'KR', title: 'Kroger Co.' },
   { phrase: 'Verizon', ticker: 'VZ', title: 'Verizon Communications' },
   { phrase: 'AT&T', ticker: 'T', title: 'AT&T Inc.' },
   { phrase: 'T-Mobile', ticker: 'TMUS', title: 'T-Mobile US' },
-  { phrase: 'Comcast', ticker: 'CMCSA', title: 'Comcast Corp.' },
   { phrase: 'Boeing', ticker: 'BA', title: 'The Boeing Company' },
   { phrase: 'Lockheed Martin', ticker: 'LMT', title: 'Lockheed Martin' },
-  { phrase: 'Raytheon', ticker: 'RTX', title: 'RTX Corp.' },
-  { phrase: 'General Electric', ticker: 'GE', title: 'GE Aerospace' },
-  { phrase: 'Honeywell', ticker: 'HON', title: 'Honeywell International' },
   { phrase: 'Tesla', ticker: 'TSLA', title: 'Tesla Inc.' },
   { phrase: 'Ford Motor', ticker: 'F', title: 'Ford Motor Co.' },
   { phrase: 'General Motors', ticker: 'GM', title: 'General Motors' },
-  { phrase: 'UPS', ticker: 'UPS', title: 'United Parcel Service' },
-  { phrase: 'FedEx', ticker: 'FDX', title: 'FedEx Corp.' },
   { phrase: 'McKesson', ticker: 'MCK', title: 'McKesson Corp.' },
   { phrase: 'Cardinal Health', ticker: 'CAH', title: 'Cardinal Health' },
-  { phrase: 'Cencora', ticker: 'COR', title: 'Cencora Inc.' },
-  { phrase: 'CVS Health', ticker: 'CVS', title: 'CVS Health' },
-  { phrase: 'Walgreens', ticker: 'WBA', title: 'Walgreens Boots Alliance' },
-  { phrase: 'UnitedHealth', ticker: 'UNH', title: 'UnitedHealth Group' },
-  { phrase: 'Visa', ticker: 'V', title: 'Visa Inc.' },
-  { phrase: 'Mastercard', ticker: 'MA', title: 'Mastercard Inc.' },
-  { phrase: 'PayPal', ticker: 'PYPL', title: 'PayPal Holdings' },
-  { phrase: 'Salesforce', ticker: 'CRM', title: 'Salesforce Inc.' },
-  { phrase: 'ServiceNow', ticker: 'NOW', title: 'ServiceNow Inc.' },
-  { phrase: 'Snowflake', ticker: 'SNOW', title: 'Snowflake Inc.' },
-  { phrase: 'Palantir', ticker: 'PLTR', title: 'Palantir Technologies' },
   { phrase: 'Sony', ticker: 'SONY', title: 'Sony Group Corp.' },
-  { phrase: 'Arm Holdings', ticker: 'ARM', title: 'Arm Holdings' },
-  { phrase: 'Marvell', ticker: 'MRVL', title: 'Marvell Technology' },
-  { phrase: 'Synopsys', ticker: 'SNPS', title: 'Synopsys Inc.' },
-  { phrase: 'Cadence Design', ticker: 'CDNS', title: 'Cadence Design Systems' },
-  { phrase: 'KLA Corporation', ticker: 'KLAC', title: 'KLA Corp.' },
-  { phrase: 'Analog Devices', ticker: 'ADI', title: 'Analog Devices' },
-  { phrase: 'NXP Semiconductors', ticker: 'NXPI', title: 'NXP Semiconductors' },
-  { phrase: 'STMicroelectronics', ticker: 'STM', title: 'STMicroelectronics' },
-  { phrase: 'ON Semiconductor', ticker: 'ON', title: 'ON Semiconductor' },
-  { phrase: 'GlobalFoundries', ticker: 'GFS', title: 'GlobalFoundries' },
-  { phrase: 'Western Digital', ticker: 'WDC', title: 'Western Digital' },
-  { phrase: 'Seagate', ticker: 'STX', title: 'Seagate Technology' },
-  { phrase: 'Oracle Cloud', ticker: 'ORCL', title: 'Oracle Corp.' },
-  { phrase: 'Cloudflare', ticker: 'NET', title: 'Cloudflare Inc.' },
-  { phrase: 'CrowdStrike', ticker: 'CRWD', title: 'CrowdStrike Holdings' },
-  { phrase: 'Palo Alto Networks', ticker: 'PANW', title: 'Palo Alto Networks' },
-  { phrase: 'ExxonMobil', ticker: 'XOM', title: 'Exxon Mobil Corp.' },
-  { phrase: 'Chevron', ticker: 'CVX', title: 'Chevron Corp.' },
-  { phrase: 'Caterpillar', ticker: 'CAT', title: 'Caterpillar Inc.' },
-  { phrase: 'Deere & Company', ticker: 'DE', title: 'Deere & Co.' },
-  { phrase: '3M Company', ticker: 'MMM', title: '3M Co.' },
+];
+
+const STRONG_SUPPLY_ANCHORS = [
+  'sole source',
+  'single source',
+  'sole-source',
+  'single-source',
+  'foundry',
+  'foundries',
+  'wafer',
+  'packaging and testing',
+  'assembly and test',
+  'osat',
+  'hbm',
+  'high bandwidth memory',
+  'substrates',
+  'contract manufacturers',
+  'third-party manufacturers',
+  'key suppliers',
+  'primary supplier',
+  'limited number of suppliers',
+  'manufacturing partners',
+  'outsourced manufacturing',
+  'ems providers',
+  'original design manufacturers',
+  'hosted on',
+  'cloud infrastructure',
+  'accounted for approximately',
+  'accounted for',
+  '% of total revenue',
+  '% of net sales',
+  '% of consolidated revenue',
+  '% of our revenue',
+  'percent of total revenue',
+  'percent of net sales',
+  'concentration of credit risk',
+  'major customers',
+  'largest customer',
+  'customer a',
+  'customer b',
 ];
 
 const UPSTREAM_KEYWORDS = [
@@ -158,6 +269,15 @@ const UPSTREAM_KEYWORDS = [
   'contract manufacturers',
   'foundry',
   'foundries',
+  'wafer',
+  'fabricate',
+  'fabrication',
+  'packaging and testing',
+  'assembly and test',
+  'osat',
+  'hbm',
+  'high bandwidth memory',
+  'substrates',
   'supply chain',
   'raw materials',
   'component suppliers',
@@ -165,7 +285,13 @@ const UPSTREAM_KEYWORDS = [
   'outsourced manufacturing',
   'primary supplier',
   'critical components',
-  'wafer',
+  'rely on third-party',
+  'depend on third-party',
+  'sourced from',
+  'cloud infrastructure',
+  'hosted on',
+  'colocation',
+  'subcontractors',
   'vendors',
 ];
 
@@ -201,11 +327,9 @@ function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function buildNameMatchers(
-  records: SecTickerRecord[]
-): Array<{ phrase: string; regex: RegExp; ticker: string; title: string }> {
+function buildNameMatchers(records: SecTickerRecord[]): NameMatcher[] {
   const seen = new Set<string>();
-  const matchers: Array<{ phrase: string; regex: RegExp; ticker: string; title: string }> = [];
+  const matchers: NameMatcher[] = [];
 
   for (const alias of WELL_KNOWN_ALIASES) {
     const key = alias.phrase.toLowerCase();
@@ -216,22 +340,20 @@ function buildNameMatchers(
       regex: new RegExp(`\\b${escapeRegex(alias.phrase)}\\b`, 'i'),
       ticker: alias.ticker,
       title: alias.title,
+      roleHint: alias.roleHint,
     });
   }
 
-  // Also index top ~600 largest SEC filers (company_tickers.json is ordered roughly by market cap/relevance)
-  // using multi-word cleaned corporate names so matches stay high-precision.
   const suffixRegex =
     /\b(inc\.?|incorporated|corp\.?|corporation|co\.?|company|ltd\.?|limited|plc|nv|n\.v\.|sa|s\.a\.|holdings?|group|international|technologies|systems)\b/gi;
 
-  for (const rec of records.slice(0, 650)) {
+  for (const rec of records.slice(0, 750)) {
     const cleaned = rec.title
       .replace(/[,/()]/g, ' ')
       .replace(suffixRegex, ' ')
       .replace(/\s+/g, ' ')
       .trim();
 
-    // Only auto-index multi-word names >= 10 chars to avoid false-positive common English words
     if (cleaned.length < 10 || !cleaned.includes(' ')) continue;
     const key = cleaned.toLowerCase();
     if (seen.has(key)) continue;
@@ -281,7 +403,11 @@ async function getSecCompanyIndex(): Promise<SecCompanyIndex | null> {
       if (res.ok) {
         const text = await res.text();
         rawJson = JSON.parse(text) as Record<string, SecTickerRecord>;
-        fs.writeFileSync(TICKERS_CACHE_FILE, text, 'utf-8');
+        try {
+          fs.writeFileSync(TICKERS_CACHE_FILE, text, 'utf-8');
+        } catch {
+          // ignore read-only cache failures in serverless
+        }
       }
     } catch {
       rawJson = null;
@@ -293,18 +419,28 @@ async function getSecCompanyIndex(): Promise<SecCompanyIndex | null> {
   if (!rawJson) return null;
 
   const records = Object.values(rawJson);
-  const byTicker = new Map<string, { cik10: string; cikNum: string; ticker: string; title: string }>();
+  const byTicker = new Map<
+    string,
+    { cik10: string; cikNum: string; ticker: string; title: string; rank: number }
+  >();
+  const byCik10 = new Map<
+    string,
+    { cik10: string; cikNum: string; ticker: string; title: string; rank: number }
+  >();
 
-  for (const rec of records) {
+  records.forEach((rec, idx) => {
     const ticker = String(rec.ticker ?? '').trim().toUpperCase();
-    if (!ticker) continue;
+    if (!ticker) return;
     const cikNum = String(rec.cik_str);
     const cik10 = cikNum.padStart(10, '0');
-    byTicker.set(ticker, { cik10, cikNum, ticker, title: rec.title });
-  }
+    const entry = { cik10, cikNum, ticker, title: rec.title, rank: idx };
+    byTicker.set(ticker, entry);
+    if (!byCik10.has(cik10)) byCik10.set(cik10, entry);
+  });
 
   companyIndexCache = {
     byTicker,
+    byCik10,
     nameMatchers: buildNameMatchers(records),
     loadedAt: Date.now(),
   };
@@ -347,7 +483,6 @@ async function getSecSubmissionInfo(symbol: string): Promise<SecSubmissionInfo |
 
     const recent = data.filings?.recent;
     const forms = recent?.form ?? [];
-    // Support both US 10-K and foreign private issuer 20-F (e.g. TSM, ASML)
     const idx = forms.findIndex((f) => f === '10-K' || f === '20-F');
 
     let latest10KDate: string | undefined;
@@ -396,8 +531,6 @@ function extractAnnualMetric(
 ): { latest?: number; yoyPercent?: number; fiscalPeriod?: string } {
   if (!usGaap) return {};
 
-  // Merge annual 10-K/20-F figures across all candidate concepts so tag switches
-  // (e.g. RevenueFromContractWithCustomer -> Revenues) always pick the latest fiscal year.
   const combined: Array<XbrlUnitEntry & { conceptPriority: number }> = [];
 
   conceptNames.forEach((concept, priorityIdx) => {
@@ -418,7 +551,6 @@ function extractAnnualMetric(
 
   if (combined.length === 0) return {};
 
-  // Sort by most recent period end, then most recent fiscal year, then concept priority
   combined.sort((a, b) => {
     const endCmp = (b.end ?? '').localeCompare(a.end ?? '');
     if (endCmp !== 0) return endCmp;
@@ -498,7 +630,6 @@ async function getSecFundamentals(cik10: string): Promise<SecFundamentals | null
         ? netInc
         : extractAnnualMetric(ifrs, ['ProfitLoss', 'ProfitLossAttributableToOwnersOfParent']);
 
-    // Extract latest shares outstanding for market cap calculation
     const shareSources = [
       data.facts?.dei?.EntityCommonStockSharesOutstanding?.units?.shares,
       usGaap?.CommonStockSharesOutstanding?.units?.shares,
@@ -580,7 +711,9 @@ export function getCached10KScan(symbol: string): SecScanResult | null {
   try {
     const file = getScanCachePath(symbol);
     if (!fs.existsSync(file)) return null;
-    return JSON.parse(fs.readFileSync(file, 'utf-8')) as SecScanResult;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf-8')) as SecScanResult;
+    if ((parsed.scannerVersion ?? 1) < SCANNER_VERSION) return null;
+    return parsed;
   } catch {
     return null;
   }
@@ -588,18 +721,16 @@ export function getCached10KScan(symbol: string): SecScanResult | null {
 
 function decodeHtmlEntities(text: string): string {
   return text
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;|&rsquo;|&lsquo;/gi, "'")
-    .replace(/&rdquo;|&ldquo;/gi, '"')
-    .replace(/&mdash;|&ndash;/gi, '—')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/&amp;|&#38;/gi, '&')
+    .replace(/&quot;|&#34;|&rdquo;|&ldquo;|&#8220;|&#8221;/gi, '"')
+    .replace(/&#39;|&apos;|&rsquo;|&lsquo;|&#8217;|&#8216;/gi, "'")
+    .replace(/&mdash;|&ndash;|&#8212;|&#8211;/gi, '—')
     .replace(/&#\d+;/g, ' ')
     .replace(/&[a-z]+;/gi, ' ');
 }
 
 function htmlToParagraphs(html: string): string[] {
-  // Remove hidden XBRL blocks, scripts, styles
   const cleaned = html
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
@@ -613,11 +744,350 @@ function htmlToParagraphs(html: string): string[] {
     .split(/\n+/)
     .map((line) => line.replace(/\s+/g, ' ').trim())
     .filter((line) => {
-      if (line.length < 95 || line.length > 1400) return false;
-      // Skip lines that are mostly numbers / table fragments
+      if (line.length < 85 || line.length > 1500) return false;
       const alphaCount = (line.match(/[a-zA-Z]/g) ?? []).length;
       return alphaCount / line.length >= 0.55;
     });
+}
+
+const BRAND_SEARCH_OVERRIDES: Record<string, string> = {
+  GOOGL: 'Google',
+  GOOG: 'Google',
+  META: 'Meta',
+  AMZN: 'Amazon',
+  MSFT: 'Microsoft',
+  AAPL: 'Apple',
+  TSLA: 'Tesla',
+  NVDA: 'NVIDIA',
+  AMD: 'AMD',
+  INTC: 'Intel',
+  QCOM: 'Qualcomm',
+  AVGO: 'Broadcom',
+  WMT: 'Walmart',
+  COST: 'Costco',
+  TGT: 'Target',
+  HD: 'Home Depot',
+  F: 'Ford',
+  GM: 'General Motors',
+  BA: 'Boeing',
+};
+
+function getSearchBrandName(rawName: string, symbol?: string): string {
+  if (symbol && BRAND_SEARCH_OVERRIDES[symbol.toUpperCase()]) {
+    return BRAND_SEARCH_OVERRIDES[symbol.toUpperCase()];
+  }
+  return rawName
+    .replace(
+      /,?\s*\b(inc|incorporated|corp|corporation|co|company|ltd|limited|plc|n\.v|nv|holdings?|group|platforms?)\b\.?/gi,
+      ''
+    )
+    .replace(/\/[a-z]{2}\b/gi, '')
+    .replace(/\.com\b/gi, '')
+    .replace(/[.,;:\s]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function inferRoleFromText(text: string, fallback?: string): string {
+  const l = text.toLowerCase();
+  if (/\b(foundry|foundries|wafer|fabricat)/.test(l)) return 'Foundry / Wafer Fab';
+  if (/\b(packaging and test|assembly and test|osat|chip packaging)/.test(l)) return 'Packaging & Test (OSAT)';
+  if (/\b(hbm|high bandwidth memory|dram|nand|memory)/.test(l)) return 'Memory / Storage Supplier';
+  if (/\b(contract manufactur|ems|odm|assembly partner)/.test(l)) return 'Contract Manufacturer';
+  if (/\b(lithography|wafer fab equipment|deposition|etch)/.test(l)) return 'Semiconductor Equipment';
+  if (/\b(cloud|aws|azure|google cloud|data center|colocation)/.test(l)) return 'Cloud / Data Center Infra';
+  if (/\b(battery|lithium|cathode|cell)/.test(l)) return 'Battery / Materials Supplier';
+  if (/\b(optical|transceiver|laser|photonic|fiber)/.test(l)) return 'Optical / Photonics Supplier';
+  if (/\b(rare earth|magnet|aluminum|steel|silicon|chemical|gas)/.test(l)) return 'Raw Materials Supplier';
+  if (/\b(logistics|freight|shipping|fulfillment)/.test(l)) return 'Logistics & Fulfillment';
+  return fallback || 'Disclosed Supplier';
+}
+
+function inferDependencyFromText(text: string, exposurePct?: number): SupplyChainDependency {
+  if (typeof exposurePct === 'number' && exposurePct >= 15) return 'high';
+  if (
+    /\b(sole[- ]source|single[- ]source|sole supplier|primary supplier|limited number of suppliers|substantially all|largest customer)\b/i.test(
+      text
+    )
+  ) {
+    return 'high';
+  }
+  return 'medium';
+}
+
+function extractRevenueExposure(text: string): { label?: string; pct?: number } {
+  const m =
+    /(?:accounted\s+for|represented|comprised)\s+(?:approximately\s+|about\s+|roughly\s+|over\s+|more\s+than\s+)?(\d{1,2}(?:\.\d+)?)\s*%/i.exec(
+      text
+    ) ??
+    /(\d{1,2}(?:\.\d+)?)\s*%\s*(?:of\s+(?:our\s+|total\s+|consolidated\s+)?(?:net\s+)?(?:revenue|revenues|net\s+sales|sales))/i.exec(
+      text
+    );
+  if (!m) return {};
+  const num = Number.parseFloat(m[1]);
+  return {
+    label: `~${m[1]}% of supplier rev`,
+    pct: Number.isFinite(num) ? num : undefined,
+  };
+}
+
+interface EftsHit {
+  _id?: string;
+  _source?: {
+    ciks?: string[];
+    display_names?: string[];
+    form?: string;
+    file_date?: string;
+    adsh?: string;
+  };
+}
+
+async function querySecEfts(query: string): Promise<EftsHit[]> {
+  const startDt = new Date();
+  startDt.setMonth(startDt.getMonth() - 24);
+  const startStr = startDt.toISOString().slice(0, 10);
+  const endStr = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+
+  const url = `https://efts.sec.gov/LATEST/search-index?q=${encodeURIComponent(
+    query
+  )}&dateRange=custom&startdt=${startStr}&enddt=${endStr}&forms=10-K,20-F`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8500);
+  try {
+    const res = await fetch(url, { signal: controller.signal, headers: SEC_HEADERS });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { hits?: { hits?: EftsHit[] } };
+    return data.hits?.hits ?? [];
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+interface ReverseCandidate {
+  cik10: string;
+  cikNum: string;
+  ticker: string;
+  name: string;
+  rank: number;
+  filingDate: string;
+  filingUrl: string;
+  priorityScore: number;
+}
+
+/**
+ * Institutional "Reverse 10-K" Supplier Discovery (Bloomberg SPLC method):
+ * Searches OTHER public companies' recent 10-K / 20-F filings on SEC EDGAR
+ * that explicitly disclose the focal company as a major customer / revenue source,
+ * then verifies the exact sentence/paragraph inside the supplier's filing to eliminate false positives.
+ */
+async function discoverReverseSecSuppliers(
+  focalSymbol: string,
+  focalName: string,
+  focalCik10: string,
+  index: SecCompanyIndex | null
+): Promise<SecDiscoveredSupplier[]> {
+  const brand = getSearchBrandName(focalName, focalSymbol);
+  if (!brand || brand.length < 3) return [];
+
+  // Run 4 targeted SEC EFTS queries in 2 polite pairs to respect SEC rate limits
+  const [exactSalesHits, exactAcctHits] = await Promise.all([
+    querySecEfts(`"sales to ${brand}"`),
+    querySecEfts(`"${brand} accounted for"`),
+  ]);
+  await sleep(160);
+  const [largestCustHits, largestRevHits] = await Promise.all([
+    querySecEfts(`"${brand}" "our largest customer"`),
+    querySecEfts(`"${brand}" "largest customer" "net revenue"`),
+  ]);
+
+  const byCik = new Map<string, ReverseCandidate>();
+
+  const collectHits = (hits: EftsHit[], queryWeight: number) => {
+    for (const hit of hits) {
+      const src = hit._source;
+      const rawCik = src?.ciks?.[0];
+      if (!rawCik) continue;
+      const cik10 = rawCik.padStart(10, '0');
+      if (cik10 === focalCik10) continue;
+
+      const idxEntry = index?.byCik10.get(cik10);
+      if (!idxEntry) continue; // Focus on actively traded public companies in SEC index
+
+      const idParts = (hit._id ?? '').split(':');
+      const accessionClean = (src?.adsh ?? idParts[0] ?? '').replace(/-/g, '');
+      const docName = idParts[1];
+      if (!accessionClean || !docName) continue;
+
+      const filingUrl = `https://www.sec.gov/Archives/edgar/data/${idxEntry.cikNum}/${accessionClean}/${docName}`;
+      const filingDate = src?.file_date ?? 'Recent';
+
+      const existing = byCik.get(cik10);
+      if (!existing) {
+        byCik.set(cik10, {
+          cik10,
+          cikNum: idxEntry.cikNum,
+          ticker: idxEntry.ticker,
+          name: idxEntry.title,
+          rank: idxEntry.rank,
+          filingDate,
+          filingUrl,
+          priorityScore: queryWeight,
+        });
+      } else {
+        const nextPriority = Math.max(existing.priorityScore, queryWeight) + 1;
+        if (filingDate > existing.filingDate) {
+          byCik.set(cik10, {
+            ...existing,
+            filingDate,
+            filingUrl,
+            priorityScore: nextPriority,
+          });
+        } else {
+          existing.priorityScore = nextPriority;
+        }
+      }
+    }
+  };
+
+  collectHits(exactSalesHits, 10);
+  collectHits(exactAcctHits, 9);
+  collectHits(largestCustHits, 7);
+  collectHits(largestRevHits, 6);
+
+  // Rank candidates: highest query signal first, then larger/established companies (lower SEC rank)
+  const topCandidates = Array.from(byCik.values())
+    .sort((a, b) => {
+      if (a.priorityScore !== b.priorityScore) return b.priorityScore - a.priorityScore;
+      return a.rank - b.rank;
+    })
+    .slice(0, 14);
+
+  if (topCandidates.length === 0) return [];
+
+  const escapedBrand = escapeRegex(brand);
+  const brandRegex = new RegExp(`\\b${escapedBrand}\\b`, 'i');
+
+  // Strict sentence-level proof that <brand> is a CUSTOMER / BUYER of the filer
+  const directCustomerProofRegex = new RegExp(
+    `(?:(?:direct\\s+)?(?:net\\s+)?sales\\s+to\\s+[^.;]{0,60}\\b${escapedBrand}\\b` +
+      `|revenues?\\s+from\\s+[^.;]{0,50}\\b${escapedBrand}\\b` +
+      `|\\b${escapedBrand}\\b[^.;]{0,240}\\b(?:accounted\\s+for|represented|comprised)\\b` +
+      `|\\b${escapedBrand}\\b[^.;]{0,80}\\b(?:is|was|remains|has\\s+been)\\s+(?:our\\s+)?(?:single\\s+)?(?:largest|biggest|top|major|primary|significant)\\s+customer` +
+      `|(?:our\\s+)?(?:single\\s+)?(?:largest|top|major|significant)\\s+customer\\s*(?:is|was|,|\\()\\s*[^.;]{0,45}\\b${escapedBrand}\\b` +
+      `|(?:supply|manufacturing|foundry|packaging)\\s+agreement\\s+with\\s+[^.;]{0,40}\\b${escapedBrand}\\b` +
+      `|(?:supplier|vendor)\\s+to\\s+[^.;]{0,40}\\b${escapedBrand}\\b)`,
+    'i'
+  );
+
+  // Reject sentences where the filer is actually BUYING / RESELLING focal company's products or using its platform
+  const reverseDirectionRejectRegex = new RegExp(
+    `(?:(?:purchase|purchased|purchases|buy|bought|procure|sourced|supplied|resell|reselling|distribute|distributing|equipped\\s+with|powered\\s+by|based\\s+on|built\\s+on|integrating)[^.;]{0,55}\\b${escapedBrand}\\b` +
+      `|\\b${escapedBrand}\\b[^.;]{0,40}\\b(?:is|was|as)\\s+(?:our|a)\\s+(?:sole|single|primary|key|major|principal)\\s+(?:supplier|vendor)` +
+      `|\\b${escapedBrand}\\b\\s+(?:app\\s+store|pay|id|ios|gpu|gpus|chips?|processors?|servers?|cloud|aws|azure)\\b` +
+      `|\\b(?:apple\\s+app\\s+store|google\\s+play|apple\\s+pay|amazon\\s+web\\s+services)\\b)`,
+    'i'
+  );
+
+  const verified: SecDiscoveredSupplier[] = [];
+  const batchSize = 3;
+
+  for (let i = 0; i < topCandidates.length; i += batchSize) {
+    if (i > 0) await sleep(180);
+    const batch = topCandidates.slice(i, i + batchSize);
+    const batchResults = await Promise.all(
+      batch.map(async (cand): Promise<SecDiscoveredSupplier | null> => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 9500);
+        try {
+          const res = await fetch(cand.filingUrl, {
+            signal: controller.signal,
+            headers: SEC_HEADERS,
+          });
+          if (!res.ok) return null;
+          const html = await res.text();
+          const bounded = html.length > 10_000_000 ? html.slice(0, 10_000_000) : html;
+          const paragraphs = htmlToParagraphs(bounded);
+
+          let bestQuote: string | null = null;
+          let bestExposure: { label?: string; pct?: number } = {};
+          let bestScore = 0;
+
+          for (const para of paragraphs) {
+            if (!brandRegex.test(para)) continue;
+            if (/\b(compete\s+with|competitors?\s+include|competitive\s+landscape)\b/i.test(para)) {
+              continue;
+            }
+
+            // Check sentence-level co-occurrence so we don't confuse unrelated sentences
+            const sentences = para.split(/(?<=[.!?])\s+/);
+            for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
+              const sent = sentences[sIdx];
+              if (!brandRegex.test(sent)) continue;
+              if (reverseDirectionRejectRegex.test(sent)) continue;
+
+              // Check single sentence first, or pair with next sentence for 2-sentence disclosures
+              const windowText =
+                sIdx + 1 < sentences.length && sent.length < 220
+                  ? `${sent} ${sentences[sIdx + 1]}`
+                  : sent;
+
+              const matchesDirectSingle = directCustomerProofRegex.test(sent);
+              const matchesDirectWindow = !matchesDirectSingle && directCustomerProofRegex.test(windowText);
+              if (!matchesDirectSingle && !matchesDirectWindow) continue;
+
+              // Re-check reverse rejection on window if using 2 sentences
+              if (matchesDirectWindow && reverseDirectionRejectRegex.test(windowText)) continue;
+
+              const exp = extractRevenueExposure(matchesDirectSingle ? sent : windowText);
+              const score = (matchesDirectSingle ? 12 : 8) + (exp.pct ? 6 : 0);
+              if (score > bestScore) {
+                bestScore = score;
+                bestExposure = exp;
+                bestQuote = para;
+              }
+            }
+          }
+
+          if (!bestQuote) return null;
+
+          const aliasMeta = WELL_KNOWN_ALIASES.find(
+            (a) => a.ticker?.toUpperCase() === cand.ticker.toUpperCase()
+          );
+
+          return {
+            id: `rev_${focalSymbol}_${cand.ticker}`,
+            name: cand.name,
+            symbol: cand.ticker,
+            cik: cand.cik10,
+            role: aliasMeta?.roleHint || inferRoleFromText(bestQuote),
+            dependencyHint: inferDependencyFromText(bestQuote, bestExposure.pct),
+            exposureHint: bestExposure.label,
+            evidenceSource: 'reverse_10k',
+            filingDate: cand.filingDate,
+            filingUrl: cand.filingUrl,
+            quote: bestQuote.length > 420 ? `${bestQuote.slice(0, 417).trimEnd()}…` : bestQuote,
+          };
+        } catch {
+          return null;
+        } finally {
+          clearTimeout(timeout);
+        }
+      })
+    );
+
+    for (const item of batchResults) {
+      if (item) verified.push(item);
+    }
+  }
+
+  return verified.sort((a, b) => {
+    const aPct = a.exposureHint ? Number.parseFloat(a.exposureHint.replace(/[^0-9.]/g, '')) || 0 : 0;
+    const bPct = b.exposureHint ? Number.parseFloat(b.exposureHint.replace(/[^0-9.]/g, '')) || 0 : 0;
+    return bPct - aPct;
+  });
 }
 
 export async function scanLatest10K(
@@ -642,34 +1112,40 @@ export async function scanLatest10K(
     );
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 16000);
-
-  let html: string;
-  try {
-    const res = await fetch(submission.latest10KUrl, {
-      signal: controller.signal,
-      headers: SEC_HEADERS,
-    });
-    if (!res.ok) {
-      throw new Error(`SEC EDGAR returned HTTP ${res.status} while fetching the 10-K.`);
+  // Run focal 10-K download + Reverse SEC 10-K Supplier Discovery in parallel!
+  const fetchFocalHtml = async (): Promise<string> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 16000);
+    try {
+      const res = await fetch(submission.latest10KUrl!, {
+        signal: controller.signal,
+        headers: SEC_HEADERS,
+      });
+      if (!res.ok) {
+        throw new Error(`SEC EDGAR returned HTTP ${res.status} while fetching the 10-K.`);
+      }
+      return await res.text();
+    } finally {
+      clearTimeout(timeout);
     }
-    html = await res.text();
-  } finally {
-    clearTimeout(timeout);
-  }
+  };
 
-  // Cap processing size for huge filings so scanning stays snappy
-  const boundedHtml = html.length > 14_000_000 ? html.slice(0, 14_000_000) : html;
+  const [html, reverseSuppliers] = await Promise.all([
+    fetchFocalHtml(),
+    discoverReverseSecSuppliers(clean, submission.name, submission.cik10, index),
+  ]);
+
+  const boundedHtml = html.length > 16_000_000 ? html.slice(0, 16_000_000) : html;
   const paragraphs = htmlToParagraphs(boundedHtml);
   const matchers = index?.nameMatchers ?? [];
+  const focalBrandLower = getSearchBrandName(submission.name, clean).toLowerCase();
 
   interface ScoredCandidate {
     direction: 'upstream' | 'downstream';
     score: number;
     matchedKeywords: string[];
     text: string;
-    detectedEntities: Array<{ name: string; symbol: string }>;
+    detectedEntities: Array<{ name: string; symbol?: string; roleHint?: string }>;
   }
 
   const scored: ScoredCandidate[] = [];
@@ -682,41 +1158,60 @@ export async function scanLatest10K(
 
     if (upHits.length === 0 && downHits.length === 0) continue;
 
-    // Deduplicate near-identical boilerplate repeats
     const prefix = lower.slice(0, 90);
     if (seenPrefixes.has(prefix)) continue;
     seenPrefixes.add(prefix);
 
-    const detectedMap = new Map<string, { name: string; symbol: string }>();
+    const detectedMap = new Map<string, { name: string; symbol?: string; roleHint?: string }>();
     for (const m of matchers) {
-      if (m.ticker === clean) continue;
+      if (m.ticker && m.ticker === clean) continue;
+      if (focalBrandLower.length >= 4 && m.phrase.toLowerCase() === focalBrandLower) continue;
       if (m.regex.test(para)) {
-        if (!detectedMap.has(m.ticker)) {
-          detectedMap.set(m.ticker, { name: m.title, symbol: m.ticker });
+        const dedupKey = m.ticker ?? m.title.toLowerCase();
+        if (!detectedMap.has(dedupKey)) {
+          detectedMap.set(dedupKey, {
+            name: m.title,
+            symbol: m.ticker,
+            roleHint: m.roleHint,
+          });
         }
       }
     }
 
     const detectedEntities = Array.from(detectedMap.values()).slice(0, 6);
     const hasPercent = /\b\d{1,2}(?:\.\d+)?%|\bten percent|\b10%\b/i.test(para);
-    const isCompetitionBoilerplate = /\b(competitors?|compete with|competitive landscape|we compete)\b/i.test(
-      para
-    );
-    const competitionPenalty = isCompetitionBoilerplate ? 5 : 0;
+    const hasStrongAnchor = STRONG_SUPPLY_ANCHORS.some((anchor) => lower.includes(anchor));
+    const isCompetitionParagraph =
+      /\b(competitors?|compete with|competing|competitive landscape|we compete|rivals|products consisting of .* include such as)\b/i.test(
+        para
+      );
 
-    const upScore =
-      upHits.length * 3 + detectedEntities.length * 2.5 + (hasPercent ? 1 : 0) - competitionPenalty;
-    const downScore =
-      downHits.length * 3 +
-      detectedEntities.length * 2.5 +
-      (hasPercent ? 2.5 : 0) -
-      competitionPenalty;
+    if (isCompetitionParagraph && !hasStrongAnchor) continue;
+    if (detectedEntities.length >= 4 && !hasStrongAnchor) continue;
+
+    const strongUpBoost =
+      /\b(sole[- ]source|single[- ]source|foundry|foundries|wafer|packaging and testing|assembly and test|osat|hbm|contract manufactur|third-party manufactur|key suppliers?|limited number of suppliers)\b/i.test(
+        para
+      )
+        ? 6
+        : 0;
+
+    const strongDownBoost =
+      /\b(accounted for .*%|% of (?:total |consolidated |our )?(?:revenue|net sales)|customer [a-d]\b|concentration of credit risk|largest customer)\b/i.test(
+        para
+      )
+        ? 7
+        : 0;
+
+    const entityBoost = Math.min(5, detectedEntities.length * 1.8);
+    const upScore = upHits.length * 3 + strongUpBoost + entityBoost + (hasPercent ? 1.5 : 0);
+    const downScore = downHits.length * 3 + strongDownBoost + entityBoost + (hasPercent ? 2.5 : 0);
 
     const direction: 'upstream' | 'downstream' = downScore > upScore ? 'downstream' : 'upstream';
     const matchedKeywords = direction === 'downstream' ? downHits : upHits;
     const score = Math.max(upScore, downScore);
 
-    if (score >= 3 && matchedKeywords.length > 0) {
+    if (score >= 4 && matchedKeywords.length > 0) {
       scored.push({
         direction,
         score,
@@ -727,7 +1222,6 @@ export async function scanLatest10K(
     }
   }
 
-  // Pick top balanced set: up to 8 upstream + 8 downstream
   const topUpstream = scored
     .filter((s) => s.direction === 'upstream')
     .sort((a, b) => b.score - a.score)
@@ -748,17 +1242,46 @@ export async function scanLatest10K(
       detectedEntities: item.detectedEntities,
     }));
 
+  // Build unified Discovered Upstream Suppliers list:
+  // 1) Reverse-10K verified suppliers (other companies disclosing focal company as customer)
+  // 2) Named upstream suppliers explicitly found inside the focal company's own 10-K
+  const discoveredMap = new Map<string, SecDiscoveredSupplier>();
+  for (const rev of reverseSuppliers) {
+    const key = rev.symbol?.toUpperCase() ?? rev.name.toLowerCase();
+    discoveredMap.set(key, rev);
+  }
+
+  for (const ex of topUpstream) {
+    for (const ent of ex.detectedEntities) {
+      const key = ent.symbol?.toUpperCase() ?? ent.name.toLowerCase();
+      if (discoveredMap.has(key)) continue;
+      discoveredMap.set(key, {
+        id: `focal_${clean}_${key.replace(/[^a-z0-9]/gi, '_')}`,
+        name: ent.name,
+        symbol: ent.symbol,
+        role: ent.roleHint || inferRoleFromText(ex.text),
+        dependencyHint: inferDependencyFromText(ex.text),
+        evidenceSource: 'focal_10k',
+        filingDate: submission.latest10KDate ?? 'Unknown',
+        filingUrl: submission.latest10KUrl,
+        quote: ex.text,
+      });
+    }
+  }
+
   // Aggregate detected entities across all excerpts
   const entityAgg = new Map<string, SecDetectedEntity>();
   for (const ex of excerpts) {
     for (const ent of ex.detectedEntities) {
-      const existing = entityAgg.get(ent.symbol);
+      const key = ent.symbol?.toUpperCase() ?? ent.name.toLowerCase();
+      const existing = entityAgg.get(key);
       if (existing) {
         existing.mentionCount += 1;
       } else {
-        entityAgg.set(ent.symbol, {
+        entityAgg.set(key, {
           name: ent.name,
           symbol: ent.symbol,
+          roleHint: ent.roleHint,
           directionHint: ex.direction,
           mentionCount: 1,
         });
@@ -772,13 +1295,19 @@ export async function scanLatest10K(
     filingDate: submission.latest10KDate ?? 'Unknown',
     filingUrl: submission.latest10KUrl,
     scannedAt: new Date().toISOString(),
+    scannerVersion: SCANNER_VERSION,
+    discoveredSuppliers: Array.from(discoveredMap.values()),
     excerpts,
     detectedEntities: Array.from(entityAgg.values()).sort(
       (a, b) => b.mentionCount - a.mentionCount
     ),
   };
 
-  ensureSecCacheDir();
-  fs.writeFileSync(getScanCachePath(clean), JSON.stringify(result, null, 2), 'utf-8');
+  try {
+    ensureSecCacheDir();
+    fs.writeFileSync(getScanCachePath(clean), JSON.stringify(result, null, 2), 'utf-8');
+  } catch {
+    // ignore cache write failures in serverless
+  }
   return result;
 }

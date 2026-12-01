@@ -2,6 +2,7 @@ import type {
   BillKind,
   BillingCycle,
   DashboardSnapshot,
+  FeedSource,
   RecipeCategory,
   ResearchPayload,
   ShelfKind,
@@ -16,10 +17,65 @@ import type {
   WeatherSearchResult,
 } from '../shared/types';
 
+const PASSCODE_STORAGE_KEY = 'my-life-passcode';
+
+export class AuthRequiredError extends Error {
+  constructor(message = 'Passcode required.') {
+    super(message);
+    this.name = 'AuthRequiredError';
+  }
+}
+
+export function getStoredPasscode(): string | null {
+  try {
+    return (
+      window.localStorage.getItem(PASSCODE_STORAGE_KEY) ||
+      window.sessionStorage.getItem(PASSCODE_STORAGE_KEY)
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredPasscode(code: string, remember: boolean): void {
+  try {
+    window.localStorage.removeItem(PASSCODE_STORAGE_KEY);
+    window.sessionStorage.removeItem(PASSCODE_STORAGE_KEY);
+    if (remember) {
+      window.localStorage.setItem(PASSCODE_STORAGE_KEY, code);
+    } else {
+      window.sessionStorage.setItem(PASSCODE_STORAGE_KEY, code);
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function clearStoredPasscode(): void {
+  try {
+    window.localStorage.removeItem(PASSCODE_STORAGE_KEY);
+    window.sessionStorage.removeItem(PASSCODE_STORAGE_KEY);
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function buildAuthHeaders(extra?: HeadersInit): Headers {
+  const headers = new Headers(extra);
+  if (!headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const passcode = getStoredPasscode();
+  if (passcode) {
+    headers.set('X-My-Life-Passcode', passcode);
+  }
+  return headers;
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
     ...options,
+    headers: buildAuthHeaders(options?.headers),
   });
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
@@ -29,12 +85,45 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
     } catch {
       // ignore json parse errors
     }
+    if (res.status === 401) {
+      throw new AuthRequiredError(message);
+    }
     throw new Error(message);
   }
   return (await res.json()) as T;
 }
 
 export const api = {
+  getAuthStatus: () => request<{ protected: boolean; authenticated: boolean }>('/api/auth/status'),
+
+  verifyPasscode: (passcode: string) =>
+    request<{ ok: boolean; protected: boolean }>('/api/auth/verify', {
+      method: 'POST',
+      body: JSON.stringify({ passcode }),
+    }),
+
+  downloadBackup: async () => {
+    const res = await fetch('/api/backup/export', {
+      headers: buildAuthHeaders(),
+    });
+    if (res.status === 401) {
+      throw new AuthRequiredError('Passcode required to export backup.');
+    }
+    if (!res.ok) {
+      throw new Error(`Backup export failed (${res.status})`);
+    }
+    const blob = await res.blob();
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `my-life-backup-${dateStamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
   getDashboard: (refresh = false) =>
     request<DashboardSnapshot>(`/api/dashboard${refresh ? '?refresh=true' : ''}`),
 
@@ -435,11 +524,26 @@ export const api = {
   updateSettings: (payload: {
     stockAlertThresholdPercent?: number;
     billUpcomingDays?: number;
+    upkeepUpcomingDays?: number;
+    enabledFeedSources?: Partial<Record<FeedSource, boolean>>;
+    autoRefreshMinutes?: number;
     temperatureUnit?: TemperatureUnit;
     activeWeatherLocationId?: string;
   }) =>
     request<DashboardSnapshot>('/api/settings', {
       method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  undoLastDelete: (token?: string) =>
+    request<DashboardSnapshot>('/api/undo', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+
+  importBackup: (payload: unknown) =>
+    request<DashboardSnapshot>('/api/backup/import', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
 

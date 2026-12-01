@@ -1,10 +1,15 @@
 import express from 'express';
 import cors from 'cors';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   createEmptyDatabase,
   createId,
+  isCloudBlobMode,
+  normalizeBackupPayload,
+  popUndoSnapshot,
+  pushUndoSnapshot,
   readDatabase,
   writeDatabase,
 } from './store.js';
@@ -48,11 +53,64 @@ import type {
   WeatherLocation,
 } from '../shared/types.js';
 
-const app = express();
+export const app = express();
 const PORT = Number(process.env.PORT) || 3001;
 
 app.use(cors());
 app.use(express.json());
+
+function getRequiredPasscode(): string {
+  return (process.env.MY_LIFE_PASSCODE ?? '').trim();
+}
+
+function isPasscodeMatch(provided: string | undefined, expected: string): boolean {
+  if (!expected) return true;
+  if (!provided) return false;
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+app.get('/api/auth/status', (req, res) => {
+  const expected = getRequiredPasscode();
+  const provided =
+    (req.header('x-my-life-passcode') ?? '').trim() ||
+    (typeof req.query.passcode === 'string' ? req.query.passcode.trim() : '');
+  res.json({
+    protected: Boolean(expected),
+    authenticated: !expected || isPasscodeMatch(provided, expected),
+  });
+});
+
+app.post('/api/auth/verify', (req, res) => {
+  const expected = getRequiredPasscode();
+  const provided = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+  if (!expected || isPasscodeMatch(provided, expected)) {
+    res.json({ ok: true, protected: Boolean(expected) });
+    return;
+  }
+  res.status(401).json({ error: 'Incorrect passcode.' });
+});
+
+app.use('/api', (req, res, next) => {
+  const expected = getRequiredPasscode();
+  if (!expected) {
+    next();
+    return;
+  }
+  if (req.path === '/auth/status' || req.path === '/auth/verify') {
+    next();
+    return;
+  }
+  const provided =
+    (req.header('x-my-life-passcode') ?? '').trim() ||
+    (typeof req.query.passcode === 'string' ? req.query.passcode.trim() : '');
+  if (isPasscodeMatch(provided, expected)) {
+    next();
+    return;
+  }
+  res.status(401).json({ error: 'Passcode required.', authRequired: true });
+});
 
 let autoDetectAttempted = false;
 
@@ -250,9 +308,12 @@ app.patch('/api/stocks/:id', async (req, res) => {
 
 app.delete('/api/stocks/:id', async (req, res) => {
   const db = readDatabase();
+  const target = db.stocks.find((s) => s.id === req.params.id);
+  const undoLabel = target ? `Deleted ${target.symbol}` : 'Deleted stock';
+  const undoToken = target ? pushUndoSnapshot(undoLabel, db) : undefined;
   db.stocks = db.stocks.filter((s) => s.id !== req.params.id);
   writeDatabase(db);
-  res.json(await buildSnapshot(false));
+  res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
 });
 
 app.post('/api/stocks/refresh', async (_req, res) => {
@@ -430,13 +491,15 @@ app.delete('/api/subscriptions/:id/history/:entryId', async (req, res) => {
     return;
   }
   const removed = (sub.billHistory ?? []).find((e) => e.id === req.params.entryId);
+  const undoLabel = removed ? `Removed ${sub.name} (${removed.month}) bill` : 'Removed bill history';
+  const undoToken = removed ? pushUndoSnapshot(undoLabel, db) : undefined;
   sub.billHistory = (sub.billHistory ?? []).filter((e) => e.id !== req.params.entryId);
   if (removed && sub.lastPaidMonth === removed.month) {
     sub.lastPaidMonth = undefined;
   }
   recalculateUtilityFromHistory(sub);
   writeDatabase(db);
-  res.json(await buildSnapshot(false));
+  res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
 });
 
 app.post('/api/subscriptions/:id/mark-paid', async (req, res) => {
@@ -472,9 +535,12 @@ app.post('/api/subscriptions/:id/mark-paid', async (req, res) => {
 
 app.delete('/api/subscriptions/:id', async (req, res) => {
   const db = readDatabase();
+  const target = db.subscriptions.find((s) => s.id === req.params.id);
+  const undoLabel = target ? `Deleted "${target.name}"` : 'Deleted bill';
+  const undoToken = target ? pushUndoSnapshot(undoLabel, db) : undefined;
   db.subscriptions = db.subscriptions.filter((s) => s.id !== req.params.id);
   writeDatabase(db);
-  res.json(await buildSnapshot(false));
+  res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
 });
 
 // ---------- TODOS ----------
@@ -631,9 +697,12 @@ app.post('/api/todos/:id/snooze', async (req, res) => {
 
 app.delete('/api/todos/:id', async (req, res) => {
   const db = readDatabase();
+  const target = db.todos.find((t) => t.id === req.params.id);
+  const undoLabel = target ? `Deleted "${target.title}"` : 'Deleted task';
+  const undoToken = target ? pushUndoSnapshot(undoLabel, db) : undefined;
   db.todos = db.todos.filter((t) => t.id !== req.params.id);
   writeDatabase(db);
-  res.json(await buildSnapshot(false));
+  res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
 });
 
 app.post('/api/todos/clear-completed', async (_req, res) => {
@@ -684,9 +753,12 @@ app.patch('/api/groceries/stores/:storeId', async (req, res) => {
 
 app.delete('/api/groceries/stores/:storeId', async (req, res) => {
   const db = readDatabase();
+  const target = db.groceryStores.find((s) => s.id === req.params.storeId);
+  const undoLabel = target ? `Deleted ${target.name} list` : 'Deleted store';
+  const undoToken = target ? pushUndoSnapshot(undoLabel, db) : undefined;
   db.groceryStores = db.groceryStores.filter((s) => s.id !== req.params.storeId);
   writeDatabase(db);
-  res.json(await buildSnapshot(false));
+  res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
 });
 
 app.post('/api/groceries/stores/:storeId/items', async (req, res) => {
@@ -743,9 +815,12 @@ app.delete('/api/groceries/stores/:storeId/items/:itemId', async (req, res) => {
     res.status(404).json({ error: 'Store not found' });
     return;
   }
+  const target = store.items.find((i) => i.id === req.params.itemId);
+  const undoLabel = target ? `Removed "${target.name}"` : 'Removed grocery item';
+  const undoToken = target ? pushUndoSnapshot(undoLabel, db) : undefined;
   store.items = store.items.filter((i) => i.id !== req.params.itemId);
   writeDatabase(db);
-  res.json(await buildSnapshot(false));
+  res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
 });
 
 app.post('/api/groceries/stores/:storeId/clear-checked', async (req, res) => {
@@ -1138,9 +1213,12 @@ app.post('/api/calendar/events', async (req, res) => {
 
 app.delete('/api/calendar/events/:id', async (req, res) => {
   const db = readDatabase();
+  const target = db.manualEvents.find((e) => e.id === req.params.id);
+  const undoLabel = target ? `Deleted "${target.title}"` : 'Deleted event';
+  const undoToken = target ? pushUndoSnapshot(undoLabel, db) : undefined;
   db.manualEvents = db.manualEvents.filter((e) => e.id !== req.params.id);
   writeDatabase(db);
-  res.json(await buildSnapshot(false));
+  res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
 });
 
 // ---------- HOME & VEHICLE UPKEEP ----------
@@ -1279,9 +1357,12 @@ app.post('/api/upkeep/:id/log', async (req, res) => {
 
 app.delete('/api/upkeep/:id', async (req, res) => {
   const db = readDatabase();
+  const target = db.upkeepItems.find((u) => u.id === req.params.id);
+  const undoLabel = target ? `Deleted "${target.name}"` : 'Deleted upkeep item';
+  const undoToken = target ? pushUndoSnapshot(undoLabel, db) : undefined;
   db.upkeepItems = db.upkeepItems.filter((u) => u.id !== req.params.id);
   writeDatabase(db);
-  res.json(await buildSnapshot(false));
+  res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
 });
 
 // ---------- RECIPE BOX ----------
@@ -1427,9 +1508,12 @@ app.post('/api/recipes/:id/send-to-groceries', async (req, res) => {
 
 app.delete('/api/recipes/:id', async (req, res) => {
   const db = readDatabase();
+  const target = db.recipes.find((r) => r.id === req.params.id);
+  const undoLabel = target ? `Deleted "${target.title}"` : 'Deleted recipe';
+  const undoToken = target ? pushUndoSnapshot(undoLabel, db) : undefined;
   db.recipes = db.recipes.filter((r) => r.id !== req.params.id);
   writeDatabase(db);
-  res.json(await buildSnapshot(false));
+  res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
 });
 
 // ---------- SHELF (READING, WATCHLIST & QUICK LINKS) ----------
@@ -1486,9 +1570,47 @@ app.patch('/api/shelf/:id', async (req, res) => {
 
 app.delete('/api/shelf/:id', async (req, res) => {
   const db = readDatabase();
+  const target = db.shelfItems.find((s) => s.id === req.params.id);
+  const undoLabel = target ? `Deleted "${target.title}"` : 'Deleted shelf item';
+  const undoToken = target ? pushUndoSnapshot(undoLabel, db) : undefined;
   db.shelfItems = db.shelfItems.filter((s) => s.id !== req.params.id);
   writeDatabase(db);
+  res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
+});
+
+// ---------- UNDO & BACKUP / RESTORE ----------
+app.post('/api/undo', async (req, res) => {
+  const token = typeof req.body?.token === 'string' ? req.body.token : undefined;
+  const restored = popUndoSnapshot(token);
+  if (!restored) {
+    res.status(404).json({ error: 'Nothing available to undo.' });
+    return;
+  }
+  writeDatabase(restored.db);
+  clearCalendarFeedCache();
   res.json(await buildSnapshot(false));
+});
+
+app.get('/api/backup/export', (_req, res) => {
+  const db = readDatabase();
+  const dateKey = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="my-life-backup-${dateKey}.json"`);
+  res.send(JSON.stringify(db, null, 2));
+});
+
+app.post('/api/backup/import', async (req, res) => {
+  try {
+    const validated = normalizeBackupPayload(req.body);
+    const current = readDatabase();
+    const undoLabel = 'Imported backup file';
+    const undoToken = pushUndoSnapshot(undoLabel, current);
+    writeDatabase(validated);
+    clearCalendarFeedCache();
+    res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid backup file.' });
+  }
 });
 
 // ---------- FEED & SETTINGS ----------
@@ -1518,6 +1640,9 @@ app.patch('/api/settings', async (req, res) => {
   const {
     stockAlertThresholdPercent,
     billUpcomingDays,
+    upkeepUpcomingDays,
+    enabledFeedSources,
+    autoRefreshMinutes,
     temperatureUnit,
     activeWeatherLocationId,
   } = req.body ?? {};
@@ -1530,6 +1655,25 @@ app.patch('/api/settings', async (req, res) => {
   }
   if (typeof billUpcomingDays === 'number' && billUpcomingDays >= 0 && billUpcomingDays <= 14) {
     db.settings.billUpcomingDays = Math.round(billUpcomingDays);
+  }
+  if (
+    typeof upkeepUpcomingDays === 'number' &&
+    upkeepUpcomingDays >= 1 &&
+    upkeepUpcomingDays <= 60
+  ) {
+    db.settings.upkeepUpcomingDays = Math.round(upkeepUpcomingDays);
+  }
+  if (enabledFeedSources && typeof enabledFeedSources === 'object' && !Array.isArray(enabledFeedSources)) {
+    db.settings.enabledFeedSources = {
+      ...(db.settings.enabledFeedSources ?? {}),
+      ...enabledFeedSources,
+    };
+  }
+  if (
+    typeof autoRefreshMinutes === 'number' &&
+    [0, 5, 15, 30].includes(Math.round(autoRefreshMinutes))
+  ) {
+    db.settings.autoRefreshMinutes = Math.round(autoRefreshMinutes);
   }
   if (temperatureUnit === 'fahrenheit' || temperatureUnit === 'celsius') {
     db.settings.temperatureUnit = temperatureUnit;
@@ -1560,19 +1704,21 @@ app.post('/api/reset-sample', async (_req, res) => {
   res.json(await buildSnapshot(false));
 });
 
-// Serve built frontend in production
-const distDir = path.resolve(process.cwd(), 'dist');
-if (fs.existsSync(path.join(distDir, 'index.html'))) {
-  app.use(express.static(distDir));
-  app.get('/{*splat}', (req, res, next) => {
-    if (req.path.startsWith('/api')) {
-      next();
-      return;
-    }
-    res.sendFile(path.join(distDir, 'index.html'));
+// Serve built frontend & listen only when running as a standalone Node server (not inside Netlify Functions)
+if (!isCloudBlobMode()) {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  if (fs.existsSync(path.join(distDir, 'index.html'))) {
+    app.use(express.static(distDir));
+    app.get('/{*splat}', (req, res, next) => {
+      if (req.path.startsWith('/api')) {
+        next();
+        return;
+      }
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, () => {
+    console.log(`My Life API running on http://localhost:${PORT}`);
   });
 }
-
-app.listen(PORT, () => {
-  console.log(`My Life API running on http://localhost:${PORT}`);
-});

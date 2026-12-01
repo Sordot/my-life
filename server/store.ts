@@ -1,10 +1,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { getStore } from '@netlify/blobs';
 import type { AppDatabase } from '../shared/types.js';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'db.json');
+const BLOB_STORE_NAME = 'my-life-data';
+const BLOB_DB_KEY = 'db';
+const BLOB_UNDO_KEY = 'undo-latest';
+
+export function isCloudBlobMode(): boolean {
+  return Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME);
+}
+
+let cloudDbCache: AppDatabase | null = null;
+let cloudDbDirty = false;
+let cloudUndoDirty = false;
 
 export function createId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(5).toString('hex')}`;
@@ -282,15 +294,7 @@ function ensureDataDir(): void {
   }
 }
 
-export function readDatabase(): AppDatabase {
-  ensureDataDir();
-  if (!fs.existsSync(DB_PATH)) {
-    const seed = createDefaultSeedData();
-    writeDatabase(seed);
-    return seed;
-  }
-  const raw = fs.readFileSync(DB_PATH, 'utf-8');
-  const parsed = JSON.parse(raw) as Partial<AppDatabase>;
+function normalizeDatabaseShape(parsed: Partial<AppDatabase>): AppDatabase {
   return {
     stocks: Array.isArray(parsed.stocks) ? parsed.stocks : [],
     subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
@@ -306,6 +310,15 @@ export function readDatabase(): AppDatabase {
     settings: {
       stockAlertThresholdPercent: parsed.settings?.stockAlertThresholdPercent ?? 2.0,
       billUpcomingDays: parsed.settings?.billUpcomingDays ?? 3,
+      upkeepUpcomingDays: parsed.settings?.upkeepUpcomingDays ?? 14,
+      enabledFeedSources:
+        parsed.settings?.enabledFeedSources && typeof parsed.settings.enabledFeedSources === 'object'
+          ? parsed.settings.enabledFeedSources
+          : {},
+      autoRefreshMinutes:
+        typeof parsed.settings?.autoRefreshMinutes === 'number'
+          ? parsed.settings.autoRefreshMinutes
+          : 15,
       dismissedFeedIds: Array.isArray(parsed.settings?.dismissedFeedIds)
         ? parsed.settings.dismissedFeedIds
         : [],
@@ -317,9 +330,168 @@ export function readDatabase(): AppDatabase {
   };
 }
 
+export async function hydrateCloudDatabase(): Promise<void> {
+  if (!isCloudBlobMode()) return;
+  const store = getStore(BLOB_STORE_NAME);
+  const existing = (await store.get(BLOB_DB_KEY, { type: 'json' })) as Partial<AppDatabase> | null;
+  if (existing && typeof existing === 'object') {
+    cloudDbCache = normalizeDatabaseShape(existing);
+    cloudDbDirty = false;
+  } else {
+    cloudDbCache = createDefaultSeedData();
+    cloudDbDirty = true;
+  }
+
+  if (undoStack.length === 0) {
+    try {
+      const savedUndo = (await store.get(BLOB_UNDO_KEY, { type: 'json' })) as UndoEntry | null;
+      if (savedUndo && savedUndo.token && savedUndo.snapshot) {
+        undoStack.push(savedUndo);
+      }
+    } catch {
+      // ignore undo hydration failures
+    }
+  }
+  cloudUndoDirty = false;
+}
+
+export async function flushCloudDatabase(): Promise<void> {
+  if (!isCloudBlobMode()) return;
+  if (!cloudDbDirty && !cloudUndoDirty) return;
+
+  const store = getStore(BLOB_STORE_NAME);
+  if (cloudDbDirty && cloudDbCache) {
+    await store.setJSON(BLOB_DB_KEY, cloudDbCache);
+    cloudDbDirty = false;
+  }
+  if (cloudUndoDirty) {
+    const latest = undoStack[undoStack.length - 1] ?? null;
+    if (latest) {
+      await store.setJSON(BLOB_UNDO_KEY, latest);
+    } else {
+      await store.delete(BLOB_UNDO_KEY);
+    }
+    cloudUndoDirty = false;
+  }
+}
+
+export function readDatabase(): AppDatabase {
+  if (isCloudBlobMode()) {
+    if (!cloudDbCache) {
+      cloudDbCache = createDefaultSeedData();
+      cloudDbDirty = true;
+    }
+    return structuredClone(cloudDbCache);
+  }
+
+  ensureDataDir();
+  if (!fs.existsSync(DB_PATH)) {
+    const seed = createDefaultSeedData();
+    writeDatabase(seed);
+    return seed;
+  }
+  const raw = fs.readFileSync(DB_PATH, 'utf-8');
+  const parsed = JSON.parse(raw) as Partial<AppDatabase>;
+  return normalizeDatabaseShape(parsed);
+}
+
+export function normalizeBackupPayload(raw: unknown): AppDatabase {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Backup file must be a valid JSON object.');
+  }
+  const parsed = raw as Partial<AppDatabase>;
+  const hasAnyKnownCollection =
+    Array.isArray(parsed.stocks) ||
+    Array.isArray(parsed.subscriptions) ||
+    Array.isArray(parsed.todos) ||
+    Array.isArray(parsed.groceryStores) ||
+    Array.isArray(parsed.recipes) ||
+    Array.isArray(parsed.upkeepItems) ||
+    Array.isArray(parsed.shelfItems);
+
+  if (!hasAnyKnownCollection) {
+    throw new Error('This file does not look like a My Life backup.');
+  }
+
+  return {
+    stocks: Array.isArray(parsed.stocks) ? parsed.stocks : [],
+    subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
+    todos: Array.isArray(parsed.todos) ? parsed.todos : [],
+    groceryStores: Array.isArray(parsed.groceryStores) ? parsed.groceryStores : [],
+    weatherLocations: Array.isArray(parsed.weatherLocations) ? parsed.weatherLocations : [],
+    supplyChainEdges: Array.isArray(parsed.supplyChainEdges) ? parsed.supplyChainEdges : [],
+    calendarFeeds: Array.isArray(parsed.calendarFeeds) ? parsed.calendarFeeds : [],
+    manualEvents: Array.isArray(parsed.manualEvents) ? parsed.manualEvents : [],
+    upkeepItems: Array.isArray(parsed.upkeepItems) ? parsed.upkeepItems : [],
+    recipes: Array.isArray(parsed.recipes) ? parsed.recipes : [],
+    shelfItems: Array.isArray(parsed.shelfItems) ? parsed.shelfItems : [],
+    settings: {
+      stockAlertThresholdPercent: parsed.settings?.stockAlertThresholdPercent ?? 2.0,
+      billUpcomingDays: parsed.settings?.billUpcomingDays ?? 3,
+      upkeepUpcomingDays: parsed.settings?.upkeepUpcomingDays ?? 14,
+      enabledFeedSources:
+        parsed.settings?.enabledFeedSources && typeof parsed.settings.enabledFeedSources === 'object'
+          ? parsed.settings.enabledFeedSources
+          : {},
+      autoRefreshMinutes:
+        typeof parsed.settings?.autoRefreshMinutes === 'number'
+          ? parsed.settings.autoRefreshMinutes
+          : 15,
+      dismissedFeedIds: Array.isArray(parsed.settings?.dismissedFeedIds)
+        ? parsed.settings.dismissedFeedIds
+        : [],
+      isSampleData: false,
+      temperatureUnit:
+        parsed.settings?.temperatureUnit === 'celsius' ? 'celsius' : 'fahrenheit',
+      activeWeatherLocationId: parsed.settings?.activeWeatherLocationId,
+    },
+  };
+}
+
 export function writeDatabase(db: AppDatabase): void {
+  if (isCloudBlobMode()) {
+    cloudDbCache = structuredClone(db);
+    cloudDbDirty = true;
+    return;
+  }
   ensureDataDir();
   const tmpPath = `${DB_PATH}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), 'utf-8');
   fs.renameSync(tmpPath, DB_PATH);
+}
+
+// In-memory pre-delete undo ring buffer (last 10 destructive operations; latest mirrored to Blobs in cloud mode)
+interface UndoEntry {
+  token: string;
+  label: string;
+  snapshot: AppDatabase;
+  createdAt: number;
+}
+
+const MAX_UNDO_ENTRIES = 10;
+const undoStack: UndoEntry[] = [];
+
+export function pushUndoSnapshot(label: string, db: AppDatabase): string {
+  const token = createId('undo');
+  const snapshot = structuredClone(db);
+  undoStack.push({ token, label, snapshot, createdAt: Date.now() });
+  if (undoStack.length > MAX_UNDO_ENTRIES) {
+    undoStack.shift();
+  }
+  cloudUndoDirty = true;
+  return token;
+}
+
+export function popUndoSnapshot(token?: string): { label: string; db: AppDatabase } | null {
+  if (undoStack.length === 0) return null;
+  if (token) {
+    const idx = undoStack.findIndex((e) => e.token === token);
+    if (idx < 0) return null;
+    const [entry] = undoStack.splice(idx, 1);
+    cloudUndoDirty = true;
+    return { label: entry.label, db: entry.snapshot };
+  }
+  const entry = undoStack.pop()!;
+  cloudUndoDirty = true;
+  return { label: entry.label, db: entry.snapshot };
 }

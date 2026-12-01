@@ -195,6 +195,9 @@ export interface WeatherSearchResult {
 export interface AppSettings {
   stockAlertThresholdPercent: number;
   billUpcomingDays: number;
+  upkeepUpcomingDays?: number;
+  enabledFeedSources?: Partial<Record<FeedSource, boolean>>;
+  autoRefreshMinutes?: number;
   dismissedFeedIds: string[];
   isSampleData?: boolean;
   temperatureUnit: TemperatureUnit;
@@ -226,9 +229,25 @@ export interface EnrichedSupplyChainEdge extends SupplyChainEdge {
 
 export interface SecDetectedEntity {
   name: string;
-  symbol: string;
+  symbol?: string;
+  roleHint?: string;
   directionHint: 'upstream' | 'downstream';
   mentionCount: number;
+}
+
+export interface SecDiscoveredSupplier {
+  id: string;
+  name: string;
+  symbol?: string;
+  cik?: string;
+  industry?: string;
+  role: string;
+  dependencyHint: SupplyChainDependency;
+  exposureHint?: string;
+  evidenceSource: 'reverse_10k' | 'focal_10k';
+  filingDate: string;
+  filingUrl: string;
+  quote: string;
 }
 
 export interface SecScanExcerpt {
@@ -236,7 +255,7 @@ export interface SecScanExcerpt {
   direction: 'upstream' | 'downstream';
   matchedKeywords: string[];
   text: string;
-  detectedEntities: Array<{ name: string; symbol: string }>;
+  detectedEntities: Array<{ name: string; symbol?: string; roleHint?: string }>;
 }
 
 export interface SecScanResult {
@@ -245,6 +264,8 @@ export interface SecScanResult {
   filingDate: string;
   filingUrl: string;
   scannedAt: string;
+  scannerVersion?: number;
+  discoveredSuppliers?: SecDiscoveredSupplier[];
   excerpts: SecScanExcerpt[];
   detectedEntities: SecDetectedEntity[];
 }
@@ -413,4 +434,6 @@ export interface DashboardSnapshot {
   feed: FeedItem[];
   settings: AppSettings;
   quotesUpdatedAt: string | null;
+  undoToken?: string;
+  undoLabel?: string;
 }

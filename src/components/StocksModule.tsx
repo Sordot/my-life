@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   ArrowUpRight,
   Edit3,
   Eye,
@@ -10,7 +12,11 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import type { StockPositionType, StockWithQuote } from '../../shared/types';
+import type {
+  StockPositionType,
+  StockWithQuote,
+  SupplyChainEdge,
+} from '../../shared/types';
 import {
   formatCurrency,
   formatRelativeTime,
@@ -20,9 +26,11 @@ import {
 import { StocksResearchView } from './StocksResearchView';
 
 export type StocksSubView = 'portfolio' | 'research';
+type StockSortKey = 'symbol' | 'price' | 'today' | 'return' | 'position';
 
 interface StocksModuleProps {
   stocks: StockWithQuote[];
+  supplyChainEdges?: SupplyChainEdge[];
   quotesUpdatedAt: string | null;
   alertThreshold: number;
   compact?: boolean;
@@ -81,6 +89,7 @@ function MiniSparkline({ data, positive }: { data?: number[]; positive: boolean 
 
 export function StocksModule({
   stocks,
+  supplyChainEdges = [],
   quotesUpdatedAt,
   alertThreshold,
   compact = false,
@@ -107,6 +116,17 @@ export function StocksModule({
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [filterType, setFilterType] = useState<'all' | 'holding' | 'watching'>('all');
+  const [sortKey, setSortKey] = useState<StockSortKey | null>(null);
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+
+  const toggleSort = (key: StockSortKey) => {
+    if (sortKey === key) {
+      setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortKey(key);
+      setSortDir(key === 'symbol' ? 'asc' : 'desc');
+    }
+  };
 
   const holdings = stocks.filter((s) => s.type === 'holding');
   const totalValue = holdings.reduce((sum, s) => sum + (s.totalValue ?? 0), 0);
@@ -121,8 +141,22 @@ export function StocksModule({
     return sum;
   }, 0);
 
-  const visibleStocks =
+  const filteredStocks =
     filterType === 'all' ? stocks : stocks.filter((s) => s.type === filterType);
+
+  const visibleStocks = sortKey
+    ? [...filteredStocks].sort((a, b) => {
+        const mult = sortDir === 'asc' ? 1 : -1;
+        if (sortKey === 'symbol') return a.symbol.localeCompare(b.symbol) * mult;
+        const getVal = (s: StockWithQuote): number => {
+          if (sortKey === 'price') return s.currentPrice ?? -Infinity;
+          if (sortKey === 'today') return s.dailyChangePercent ?? -Infinity;
+          if (sortKey === 'return') return s.totalReturnPercent ?? -Infinity;
+          return s.totalValue ?? -Infinity;
+        };
+        return (getVal(a) - getVal(b)) * mult;
+      })
+    : filteredStocks;
 
   const resetForm = () => {
     setSymbol('');
@@ -218,6 +252,7 @@ export function StocksModule({
 
         <StocksResearchView
           stocks={stocks}
+          supplyChainEdges={supplyChainEdges}
           initialSymbol={researchSymbol}
           onFollowTicker={async (sym, companyName) => {
             await onAddStock({
@@ -499,12 +534,64 @@ export function StocksModule({
           <table className="data-table">
             <thead>
               <tr>
-                <th>Symbol</th>
-                <th className="num-col">Price</th>
-                <th className="num-col">Today</th>
-                <th className="num-col">% Return</th>
+                <th>
+                  <button
+                    type="button"
+                    className="sort-th-btn"
+                    onClick={() => toggleSort('symbol')}
+                  >
+                    Symbol
+                    {sortKey === 'symbol' &&
+                      (sortDir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                  </button>
+                </th>
+                <th className="num-col">
+                  <button
+                    type="button"
+                    className="sort-th-btn right"
+                    onClick={() => toggleSort('price')}
+                  >
+                    Price
+                    {sortKey === 'price' &&
+                      (sortDir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                  </button>
+                </th>
+                <th className="num-col">
+                  <button
+                    type="button"
+                    className="sort-th-btn right"
+                    onClick={() => toggleSort('today')}
+                  >
+                    Today
+                    {sortKey === 'today' &&
+                      (sortDir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                  </button>
+                </th>
+                <th className="num-col">
+                  <button
+                    type="button"
+                    className="sort-th-btn right"
+                    onClick={() => toggleSort('return')}
+                  >
+                    % Return
+                    {sortKey === 'return' &&
+                      (sortDir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                  </button>
+                </th>
                 {!compact && <th>Trend</th>}
-                {!compact && <th className="num-col">Position</th>}
+                {!compact && (
+                  <th className="num-col">
+                    <button
+                      type="button"
+                      className="sort-th-btn right"
+                      onClick={() => toggleSort('position')}
+                    >
+                      Position
+                      {sortKey === 'position' &&
+                        (sortDir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                    </button>
+                  </th>
+                )}
                 <th className="num-col">{compact ? '' : 'Actions'}</th>
               </tr>
             </thead>

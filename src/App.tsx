@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckSquare,
   ChefHat,
@@ -10,8 +10,9 @@ import {
   X,
 } from 'lucide-react';
 import type { DashboardSnapshot, ModuleTarget } from '../shared/types';
-import { api } from './api';
+import { api, AuthRequiredError, clearStoredPasscode } from './api';
 import { TopBar, type ActiveTab } from './components/TopBar';
+import { PasscodeGate } from './components/PasscodeGate';
 import { ActivityFeed } from './components/ActivityFeed';
 import { StocksModule, type StocksSubView } from './components/StocksModule';
 import { SubscriptionsModule } from './components/SubscriptionsModule';
@@ -22,6 +23,9 @@ import { UpkeepModule } from './components/UpkeepModule';
 import { RecipesModule } from './components/RecipesModule';
 import { ShelfModule } from './components/ShelfModule';
 import { WeekGlanceStrip } from './components/WeekGlanceStrip';
+import { CommandPalette } from './components/CommandPalette';
+import { SettingsModal } from './components/SettingsModal';
+import { UndoToast } from './components/UndoToast';
 
 function getInitialTheme(): 'light' | 'dark' {
   const saved = localStorage.getItem('my-life-theme');
@@ -36,11 +40,22 @@ function getTodayDateKey(): string {
   ).padStart(2, '0')}`;
 }
 
+const TAB_HOTKEYS: Record<string, ActiveTab> = {
+  '1': 'overview',
+  '2': 'agenda',
+  '3': 'finance',
+  '4': 'life',
+  '5': 'kitchen',
+  '6': 'shelf',
+};
+
 export function App() {
   const [data, setData] = useState<DashboardSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [locked, setLocked] = useState(false);
+  const [authProtected, setAuthProtected] = useState(false);
 
   // Grouped 6-pill navigation state
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
@@ -52,7 +67,13 @@ export function App() {
   const [researchSymbol, setResearchSymbol] = useState<string | undefined>(undefined);
   const [theme, setTheme] = useState<'light' | 'dark'>(getInitialTheme);
 
-  const navigateToModule = (target: ModuleTarget) => {
+  // Global overlays & undo toast
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [undoToast, setUndoToast] = useState<{ token: string; label: string } | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
+
+  const navigateToModule = useCallback((target: ModuleTarget) => {
     switch (target) {
       case 'agenda':
         setActiveTab('agenda');
@@ -85,14 +106,14 @@ export function App() {
         setActiveTab('shelf');
         break;
     }
-  };
+  }, []);
 
-  const openStockResearch = (sym: string) => {
+  const openStockResearch = useCallback((sym: string) => {
     setResearchSymbol(sym.toUpperCase());
     setStocksSubView('research');
     setFinanceSub('stocks');
     setActiveTab('finance');
-  };
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -102,10 +123,23 @@ export function App() {
   const loadDashboard = useCallback(async (forceRefresh = false) => {
     try {
       setError(null);
+      const auth = await api.getAuthStatus().catch(() => ({ protected: false, authenticated: true }));
+      setAuthProtected(auth.protected);
+      if (auth.protected && !auth.authenticated) {
+        setLocked(true);
+        setLoading(false);
+        return;
+      }
+      setLocked(false);
       const snapshot = await api.getDashboard(forceRefresh);
       setData(snapshot);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to reach local dashboard API.');
+      if (err instanceof AuthRequiredError) {
+        setAuthProtected(true);
+        setLocked(true);
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Unable to reach dashboard API.');
     } finally {
       setLoading(false);
     }
@@ -115,14 +149,112 @@ export function App() {
     void loadDashboard(false);
   }, [loadDashboard]);
 
+  // Silent background auto-refresh when tab is visible
+  const autoRefreshMinutes = data?.settings.autoRefreshMinutes ?? 15;
+  useEffect(() => {
+    if (!autoRefreshMinutes || autoRefreshMinutes <= 0) return;
+    const ms = autoRefreshMinutes * 60 * 1000;
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadDashboard(false);
+      }
+    }, ms);
+    return () => window.clearInterval(interval);
+  }, [autoRefreshMinutes, loadDashboard]);
+
+  // Global keyboard shortcuts (Ctrl+K, 1-6 tabs, comma for Settings, Esc)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSettingsOpen(false);
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (paletteOpen) setPaletteOpen(false);
+        if (settingsOpen) setSettingsOpen(false);
+        return;
+      }
+
+      // Skip single-key shortcuts while typing inside form inputs
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        target?.isContentEditable ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey
+      ) {
+        return;
+      }
+
+      if (e.key === ',') {
+        e.preventDefault();
+        setPaletteOpen(false);
+        setSettingsOpen((prev) => !prev);
+        return;
+      }
+
+      const mappedTab = TAB_HOTKEYS[e.key];
+      if (mappedTab && !paletteOpen && !settingsOpen) {
+        e.preventDefault();
+        setActiveTab(mappedTab);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [paletteOpen, settingsOpen]);
+
+  const showUndoToast = useCallback((token: string, label: string) => {
+    if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
+    setUndoToast({ token, label });
+    undoTimerRef.current = window.setTimeout(() => {
+      setUndoToast(null);
+      undoTimerRef.current = null;
+    }, 5500);
+  }, []);
+
+  const dismissUndoToast = useCallback(() => {
+    if (undoTimerRef.current) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    setUndoToast(null);
+  }, []);
+
   const runMutation = async (fn: () => Promise<DashboardSnapshot>) => {
     try {
       setError(null);
       const updated = await fn();
       setData(updated);
+      if (updated.undoToken && updated.undoLabel) {
+        showUndoToast(updated.undoToken, updated.undoLabel);
+      }
     } catch (err) {
+      if (err instanceof AuthRequiredError) {
+        setAuthProtected(true);
+        setLocked(true);
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Something went wrong.');
     }
+  };
+
+  const handleLockDashboard = useCallback(() => {
+    clearStoredPasscode();
+    setData(null);
+    setLocked(true);
+  }, []);
+
+  const handleUndo = async (token: string) => {
+    dismissUndoToast();
+    await runMutation(() => api.undoLastDelete(token));
   };
 
   const handleRefreshAll = async () => {
@@ -146,6 +278,21 @@ export function App() {
       )
     : 0;
 
+  if (locked) {
+    return (
+      <>
+        <div className="eco-backdrop" aria-hidden="true" />
+        <PasscodeGate
+          onUnlocked={() => {
+            setLocked(false);
+            setLoading(true);
+            void loadDashboard(false);
+          }}
+        />
+      </>
+    );
+  }
+
   return (
     <>
       <div className="eco-backdrop" aria-hidden="true" />
@@ -157,6 +304,8 @@ export function App() {
           theme={theme}
           onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
           onRefreshQuotes={() => void handleRefreshAll()}
+          onOpenSearch={() => setPaletteOpen(true)}
+          onOpenSettings={() => setSettingsOpen(true)}
           refreshing={refreshing}
           quotesUpdatedAt={data?.quotesUpdatedAt ?? null}
           counts={{
@@ -213,15 +362,29 @@ export function App() {
         )}
 
         {loading || !data ? (
-          <div className="glass-card module-card" style={{ padding: 48, textAlign: 'center' }}>
-            <div style={{ color: 'var(--text-secondary)', fontSize: '0.95rem' }}>
-              Syncing your dashboard…
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }} aria-busy="true">
+            <div className="glass-card module-card">
+              <div className="skeleton-line" style={{ width: '32%', height: 20 }} />
+              <div className="skeleton-line" style={{ width: '58%', height: 13 }} />
+              <div className="feed-grid">
+                <div className="skeleton-block" style={{ height: 112 }} />
+                <div className="skeleton-block" style={{ height: 112 }} />
+                <div className="skeleton-block" style={{ height: 112 }} />
+              </div>
+            </div>
+            <div className="glass-card module-card">
+              <div className="skeleton-line" style={{ width: '28%', height: 20 }} />
+              <div className="week-ribbon">
+                {[0, 1, 2, 3, 4, 5, 6].map((i) => (
+                  <div key={i} className="skeleton-block" style={{ height: 116 }} />
+                ))}
+              </div>
             </div>
           </div>
         ) : (
-          <>
+          <div key={activeTab} className="view-enter">
             {activeTab === 'overview' && (
-              <>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
                 <ActivityFeed
                   items={data.feed}
                   dismissedCount={data.settings.dismissedFeedIds.length}
@@ -247,7 +410,7 @@ export function App() {
                   onQuickAddTodo={(payload) => runMutation(() => api.addTodo(payload))}
                   onQuickAddEvent={(payload) => runMutation(() => api.addCalendarEvent(payload))}
                 />
-              </>
+              </div>
             )}
 
             {activeTab === 'agenda' && (
@@ -294,6 +457,7 @@ export function App() {
                 {financeSub === 'stocks' ? (
                   <StocksModule
                     stocks={data.stocks}
+                    supplyChainEdges={data.supplyChainEdges}
                     quotesUpdatedAt={data.quotesUpdatedAt}
                     alertThreshold={data.settings.stockAlertThresholdPercent}
                     refreshing={refreshing}
@@ -342,7 +506,10 @@ export function App() {
                     <CheckSquare size={15} />
                     <span>To-Do</span>
                     {openTodoCount > 0 && (
-                      <span className="badge badge-eco" style={{ padding: '1px 7px', fontSize: '0.7rem' }}>
+                      <span
+                        className="badge badge-eco"
+                        style={{ padding: '1px 7px', fontSize: '0.7rem' }}
+                      >
                         {openTodoCount}
                       </span>
                     )}
@@ -355,7 +522,10 @@ export function App() {
                     <Wrench size={15} />
                     <span>Upkeep</span>
                     {data.upkeepItems.length > 0 && (
-                      <span className="badge badge-neutral" style={{ padding: '1px 7px', fontSize: '0.7rem' }}>
+                      <span
+                        className="badge badge-neutral"
+                        style={{ padding: '1px 7px', fontSize: '0.7rem' }}
+                      >
                         {data.upkeepItems.length}
                       </span>
                     )}
@@ -394,9 +564,12 @@ export function App() {
                     onClick={() => setKitchenSub('groceries')}
                   >
                     <ShoppingBasket size={15} />
-                    <span>Grocery Lists</span>
+                    <span>Groceries</span>
                     {openGroceryCount > 0 && (
-                      <span className="badge badge-eco" style={{ padding: '1px 7px', fontSize: '0.7rem' }}>
+                      <span
+                        className="badge badge-eco"
+                        style={{ padding: '1px 7px', fontSize: '0.7rem' }}
+                      >
                         {openGroceryCount}
                       </span>
                     )}
@@ -409,7 +582,10 @@ export function App() {
                     <ChefHat size={15} />
                     <span>Recipe Box</span>
                     {data.recipes.length > 0 && (
-                      <span className="badge badge-neutral" style={{ padding: '1px 7px', fontSize: '0.7rem' }}>
+                      <span
+                        className="badge badge-neutral"
+                        style={{ padding: '1px 7px', fontSize: '0.7rem' }}
+                      >
                         {data.recipes.length}
                       </span>
                     )}
@@ -460,9 +636,54 @@ export function App() {
                 onDelete={(id) => runMutation(() => api.deleteShelfItem(id))}
               />
             )}
-          </>
+          </div>
         )}
       </div>
+
+      {/* Global Overlays */}
+      <CommandPalette
+        open={paletteOpen}
+        data={data}
+        onClose={() => setPaletteOpen(false)}
+        onSelectTab={setActiveTab}
+        onNavigateModule={navigateToModule}
+        onOpenStockResearch={openStockResearch}
+        onQuickAddTodo={(title) => runMutation(() => api.addTodo({ title }))}
+        onQuickAddGrocery={(storeId, name) =>
+          runMutation(() => api.addGroceryItem(storeId, { name }))
+        }
+        onQuickAddEvent={(payload) => runMutation(() => api.addCalendarEvent(payload))}
+        onQuickAddShelf={(payload) =>
+          runMutation(() =>
+            api.addShelfItem({
+              title: payload.title,
+              url: payload.url,
+              kind: payload.url ? 'link' : 'article',
+            })
+          )
+        }
+      />
+
+      {data && (
+        <SettingsModal
+          open={settingsOpen}
+          settings={data.settings}
+          authProtected={authProtected}
+          onLockDashboard={handleLockDashboard}
+          onClose={() => setSettingsOpen(false)}
+          onUpdateSettings={(payload) => runMutation(() => api.updateSettings(payload))}
+          onImportBackup={(json) => runMutation(() => api.importBackup(json))}
+        />
+      )}
+
+      {undoToast && (
+        <UndoToast
+          label={undoToast.label}
+          token={undoToast.token}
+          onUndo={(token) => void handleUndo(token)}
+          onDismiss={dismissUndoToast}
+        />
+      )}
     </>
   );
 }
