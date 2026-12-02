@@ -6,11 +6,13 @@ import {
   CheckSquare,
   Clock,
   CreditCard,
+  EyeOff,
   Info,
   Link2,
   MapPin,
   Plus,
   RefreshCw,
+  RotateCcw,
   Star,
   Trash2,
   Wrench,
@@ -18,6 +20,7 @@ import {
 import type {
   AgendaEvent,
   CalendarFeedSource,
+  HiddenCalendarEvent,
   ModuleTarget,
   SubscriptionItem,
   TodoItem,
@@ -29,6 +32,7 @@ interface AgendaModuleProps {
   events: AgendaEvent[];
   feeds: CalendarFeedSource[];
   feedErrors: Record<string, string>;
+  hiddenEvents: HiddenCalendarEvent[];
   todos: TodoItem[];
   subscriptions: SubscriptionItem[];
   upkeepItems: UpkeepItem[];
@@ -46,6 +50,14 @@ interface AgendaModuleProps {
     notes?: string;
   }) => Promise<void>;
   onDeleteEvent: (id: string) => Promise<void>;
+  onHideSyncedEvent: (payload: {
+    id: string;
+    scope?: 'occurrence' | 'series';
+    title: string;
+    date?: string;
+    sourceName?: string;
+  }) => Promise<void>;
+  onRestoreHiddenEvent: (payload: { id?: string; all?: boolean }) => Promise<void>;
 }
 
 const FEED_COLORS = ['#0284c7', '#22b14c', '#7c3aed', '#d97706', '#e11d48', '#0d9488'];
@@ -128,6 +140,8 @@ interface UnifiedAgendaRow {
   sourceLabel: string;
   color: string;
   isManualEvent?: boolean;
+  seriesKey?: string;
+  isRecurring?: boolean;
   isHighPriority?: boolean;
   moduleTarget?: ModuleTarget;
 }
@@ -159,6 +173,7 @@ export function AgendaModule({
   events,
   feeds,
   feedErrors,
+  hiddenEvents,
   todos,
   subscriptions,
   upkeepItems,
@@ -169,11 +184,15 @@ export function AgendaModule({
   onRefreshFeeds,
   onAddEvent,
   onDeleteEvent,
+  onHideSyncedEvent,
+  onRestoreHiddenEvent,
 }: AgendaModuleProps) {
   const [rangeDays, setRangeDays] = useState<14 | 30>(14);
   const [overlays, setOverlays] = useState<OverlayPrefs>(loadOverlayPrefs);
   const [showEventForm, setShowEventForm] = useState(false);
   const [showFeedsPanel, setShowFeedsPanel] = useState(false);
+  const [showHiddenPanel, setShowHiddenPanel] = useState(false);
+  const [confirmSeriesRowId, setConfirmSeriesRowId] = useState<string | null>(null);
   const [showIcsHelp, setShowIcsHelp] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -198,6 +217,14 @@ export function AgendaModule({
       // ignore storage errors
     }
   }, [overlays]);
+
+  const browserTimeZone = (() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone;
+    } catch {
+      return undefined;
+    }
+  })();
 
   const now = new Date();
   const windowStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -227,6 +254,8 @@ export function AgendaModule({
       sourceLabel: ev.sourceName,
       color: ev.sourceColor,
       isManualEvent: ev.isManual,
+      seriesKey: ev.seriesKey,
+      isRecurring: ev.isRecurring,
     });
   }
 
@@ -371,6 +400,7 @@ export function AgendaModule({
               Next {rangeDays} days · {todayCount} {todayCount === 1 ? 'item' : 'items'} today ·{' '}
               {feeds.filter((f) => f.enabled).length} synced{' '}
               {feeds.filter((f) => f.enabled).length === 1 ? 'calendar' : 'calendars'}
+              {browserTimeZone ? ` · ${browserTimeZone}` : ''}
             </div>
           </div>
         </div>
@@ -385,6 +415,17 @@ export function AgendaModule({
             >
               <RefreshCw size={13} className={refreshing ? 'spin' : ''} />
               Sync
+            </button>
+          )}
+          {hiddenEvents.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setShowHiddenPanel((v) => !v)}
+              title="View or restore synced events removed locally from your agenda"
+            >
+              <EyeOff size={13} />
+              Hidden ({hiddenEvents.length})
             </button>
           )}
           <button
@@ -662,6 +703,64 @@ export function AgendaModule({
         </div>
       )}
 
+      {/* Locally Hidden Synced Events Manager */}
+      {showHiddenPanel && hiddenEvents.length > 0 && (
+        <div className="form-panel">
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 8,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div>
+              <strong style={{ fontSize: '0.88rem' }}>
+                Hidden Synced Events ({hiddenEvents.length})
+              </strong>
+              <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                Removed from My Life only — never writes back to your external calendar.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                void onRestoreHiddenEvent({ all: true });
+                setShowHiddenPanel(false);
+              }}
+            >
+              <RotateCcw size={12} /> Restore All
+            </button>
+          </div>
+
+          <div className="item-list">
+            {hiddenEvents.map((h) => (
+              <div key={`${h.scope}_${h.id}`} className="item-row">
+                <div className="item-main">
+                  <span className="item-title" style={{ fontWeight: 600 }}>
+                    {h.title}
+                  </span>
+                  <span style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
+                    {h.scope === 'series' ? 'All repeating dates' : h.date || 'Single occurrence'}
+                    {h.sourceName ? ` · ${h.sourceName}` : ''}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ padding: '4px 10px', fontSize: '0.73rem' }}
+                  onClick={() => void onRestoreHiddenEvent({ id: h.id })}
+                >
+                  <RotateCcw size={12} /> Restore
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Unified Next 14 / 30 Days Timeline */}
       {dayEntries.length === 0 ? (
         <div className="empty-calm">
@@ -763,6 +862,85 @@ export function AgendaModule({
                           >
                             <Trash2 size={14} />
                           </button>
+                        )}
+                        {row.kind === 'event' && !row.isManualEvent && (
+                          confirmSeriesRowId === row.id && row.isRecurring && row.seriesKey ? (
+                            <div
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                style={{ padding: '3px 8px', fontSize: '0.7rem' }}
+                                onClick={() => {
+                                  setConfirmSeriesRowId(null);
+                                  void onHideSyncedEvent({
+                                    id: row.id,
+                                    scope: 'occurrence',
+                                    title: row.title,
+                                    date: row.date,
+                                    sourceName: row.sourceLabel,
+                                  });
+                                }}
+                                title="Hide only this date locally"
+                              >
+                                This date
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                style={{ padding: '3px 8px', fontSize: '0.7rem' }}
+                                onClick={() => {
+                                  setConfirmSeriesRowId(null);
+                                  void onHideSyncedEvent({
+                                    id: row.seriesKey!,
+                                    scope: 'series',
+                                    title: row.title,
+                                    sourceName: row.sourceLabel,
+                                  });
+                                }}
+                                title="Hide all future occurrences of this recurring event locally"
+                              >
+                                All repeats
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-ghost btn-sm"
+                                style={{ padding: '3px 6px', fontSize: '0.7rem' }}
+                                onClick={() => setConfirmSeriesRowId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ padding: 5, borderRadius: 8, color: 'var(--text-muted)' }}
+                              onClick={() => {
+                                if (row.isRecurring && row.seriesKey) {
+                                  setConfirmSeriesRowId(row.id);
+                                } else {
+                                  void onHideSyncedEvent({
+                                    id: row.id,
+                                    scope: 'occurrence',
+                                    title: row.title,
+                                    date: row.date,
+                                    sourceName: row.sourceLabel,
+                                  });
+                                }
+                              }}
+                              title="Remove from My Life agenda (does not modify your synced calendar)"
+                              aria-label={`Remove ${row.title} from My Life agenda`}
+                            >
+                              <EyeOff size={14} />
+                            </button>
+                          )
                         )}
                       </div>
                     );

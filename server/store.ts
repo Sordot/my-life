@@ -244,6 +244,7 @@ export function createDefaultSeedData(): AppDatabase {
     supplyChainEdges: [],
     calendarFeeds: [],
     manualEvents: [],
+    hiddenCalendarEvents: [],
     upkeepItems: [],
     recipes: [],
     shelfItems: [],
@@ -275,6 +276,7 @@ export function createEmptyDatabase(): AppDatabase {
     supplyChainEdges: [],
     calendarFeeds: [],
     manualEvents: [],
+    hiddenCalendarEvents: [],
     upkeepItems: [],
     recipes: [],
     shelfItems: [],
@@ -304,6 +306,9 @@ function normalizeDatabaseShape(parsed: Partial<AppDatabase>): AppDatabase {
     supplyChainEdges: Array.isArray(parsed.supplyChainEdges) ? parsed.supplyChainEdges : [],
     calendarFeeds: Array.isArray(parsed.calendarFeeds) ? parsed.calendarFeeds : [],
     manualEvents: Array.isArray(parsed.manualEvents) ? parsed.manualEvents : [],
+    hiddenCalendarEvents: Array.isArray(parsed.hiddenCalendarEvents)
+      ? parsed.hiddenCalendarEvents
+      : [],
     upkeepItems: Array.isArray(parsed.upkeepItems) ? parsed.upkeepItems : [],
     recipes: Array.isArray(parsed.recipes) ? parsed.recipes : [],
     shelfItems: Array.isArray(parsed.shelfItems) ? parsed.shelfItems : [],
@@ -422,6 +427,9 @@ export function normalizeBackupPayload(raw: unknown): AppDatabase {
     supplyChainEdges: Array.isArray(parsed.supplyChainEdges) ? parsed.supplyChainEdges : [],
     calendarFeeds: Array.isArray(parsed.calendarFeeds) ? parsed.calendarFeeds : [],
     manualEvents: Array.isArray(parsed.manualEvents) ? parsed.manualEvents : [],
+    hiddenCalendarEvents: Array.isArray(parsed.hiddenCalendarEvents)
+      ? parsed.hiddenCalendarEvents
+      : [],
     upkeepItems: Array.isArray(parsed.upkeepItems) ? parsed.upkeepItems : [],
     recipes: Array.isArray(parsed.recipes) ? parsed.recipes : [],
     shelfItems: Array.isArray(parsed.shelfItems) ? parsed.shelfItems : [],

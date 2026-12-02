@@ -317,6 +317,15 @@ export interface ManualCalendarEvent {
   createdAt: string;
 }
 
+export interface HiddenCalendarEvent {
+  id: string; // occurrence ID (ics_<feedId>_<uid>_<YYYY-MM-DD>) or series key (ics_<feedId>_<uid>)
+  scope: 'occurrence' | 'series';
+  title: string;
+  date?: string; // YYYY-MM-DD for single occurrence
+  sourceName?: string;
+  hiddenAt: string;
+}
+
 export interface AgendaEvent {
   id: string;
   title: string;
@@ -329,6 +338,10 @@ export interface AgendaEvent {
   sourceName: string;
   sourceColor: string;
   isManual: boolean;
+  /** Stable identifier shared across all occurrences of a synced calendar event */
+  seriesKey?: string;
+  /** True when this synced event comes from a recurring RRULE */
+  isRecurring?: boolean;
 }
 
 // Home & Vehicle Upkeep
@@ -411,6 +424,7 @@ export interface AppDatabase {
   supplyChainEdges: SupplyChainEdge[];
   calendarFeeds: CalendarFeedSource[];
   manualEvents: ManualCalendarEvent[];
+  hiddenCalendarEvents?: HiddenCalendarEvent[];
   upkeepItems: UpkeepItem[];
   recipes: RecipeItem[];
   shelfItems: ShelfItem[];
@@ -426,6 +440,7 @@ export interface DashboardSnapshot {
   supplyChainEdges: SupplyChainEdge[];
   calendarFeeds: CalendarFeedSource[];
   manualEvents: ManualCalendarEvent[];
+  hiddenCalendarEvents: HiddenCalendarEvent[];
   agendaEvents: AgendaEvent[];
   calendarFeedErrors: Record<string, string>;
   upkeepItems: UpkeepItem[];

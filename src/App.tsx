@@ -418,6 +418,7 @@ export function App() {
                 events={data.agendaEvents}
                 feeds={data.calendarFeeds}
                 feedErrors={data.calendarFeedErrors}
+                hiddenEvents={data.hiddenCalendarEvents ?? []}
                 todos={data.todos}
                 subscriptions={data.subscriptions}
                 upkeepItems={data.upkeepItems}
@@ -430,6 +431,12 @@ export function App() {
                 onRefreshFeeds={() => runMutation(() => api.refreshCalendarFeeds())}
                 onAddEvent={(payload) => runMutation(() => api.addCalendarEvent(payload))}
                 onDeleteEvent={(id) => runMutation(() => api.deleteCalendarEvent(id))}
+                onHideSyncedEvent={(payload) =>
+                  runMutation(() => api.hideCalendarEvent(payload))
+                }
+                onRestoreHiddenEvent={(payload) =>
+                  runMutation(() => api.restoreHiddenCalendarEvent(payload))
+                }
               />
             )}
 

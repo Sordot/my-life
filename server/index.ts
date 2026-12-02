@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,7 +25,12 @@ import {
   getCompanyResearchProfile,
   scanLatest10K,
 } from './sec.js';
-import { clearCalendarFeedCache, getUpcomingAgendaEvents } from './calendar.js';
+import {
+  clearCalendarFeedCache,
+  getNowInTimeZone,
+  getUpcomingAgendaEvents,
+  isValidTimeZone,
+} from './calendar.js';
 import { generateActivityFeed } from './feed.js';
 import type {
   BillHistoryEntry,
@@ -55,9 +61,17 @@ import type {
 
 export const app = express();
 const PORT = Number(process.env.PORT) || 3001;
+const requestTimeZoneStorage = new AsyncLocalStorage<string>();
 
 app.use(cors());
 app.use(express.json());
+
+// Capture the browser's IANA timezone header so Netlify (UTC) formats calendar events & feed dates in the user's local timezone
+app.use('/api', (req, _res, next) => {
+  const headerTz = (req.header('x-my-life-timezone') ?? '').trim();
+  const validTz = isValidTimeZone(headerTz) ? headerTz : '';
+  requestTimeZoneStorage.run(validTz, next);
+});
 
 function getRequiredPasscode(): string {
   return (process.env.MY_LIFE_PASSCODE ?? '').trim();
@@ -138,12 +152,29 @@ async function buildSnapshot(forceRefresh = false): Promise<DashboardSnapshot> {
     }
   }
 
+  const activeTimeZone =
+    requestTimeZoneStorage.getStore() ||
+    Intl.DateTimeFormat().resolvedOptions().timeZone ||
+    'UTC';
+
   const [{ stocks, quotesUpdatedAt }, weatherLocations, agenda] = await Promise.all([
     enrichStocksWithQuotes(db.stocks, forceRefresh),
     enrichWeatherLocations(db.weatherLocations, db.settings.temperatureUnit, forceRefresh),
-    getUpcomingAgendaEvents(db.calendarFeeds, db.manualEvents, forceRefresh),
+    getUpcomingAgendaEvents(
+      db.calendarFeeds,
+      db.manualEvents,
+      forceRefresh,
+      db.hiddenCalendarEvents ?? [],
+      activeTimeZone
+    ),
   ]);
-  const feed = generateActivityFeed(db, stocks, weatherLocations, agenda.events, new Date());
+  const feed = generateActivityFeed(
+    db,
+    stocks,
+    weatherLocations,
+    agenda.events,
+    getNowInTimeZone(activeTimeZone)
+  );
 
   return {
     stocks,
@@ -154,6 +185,7 @@ async function buildSnapshot(forceRefresh = false): Promise<DashboardSnapshot> {
     supplyChainEdges: db.supplyChainEdges,
     calendarFeeds: db.calendarFeeds,
     manualEvents: db.manualEvents,
+    hiddenCalendarEvents: db.hiddenCalendarEvents ?? [],
     agendaEvents: agenda.events,
     calendarFeedErrors: agenda.errors,
     upkeepItems: db.upkeepItems,
@@ -1174,6 +1206,10 @@ app.patch('/api/calendar/feeds/:id', async (req, res) => {
 app.delete('/api/calendar/feeds/:id', async (req, res) => {
   const db = readDatabase();
   db.calendarFeeds = db.calendarFeeds.filter((f) => f.id !== req.params.id);
+  const feedPrefix = `ics_${req.params.id}_`;
+  db.hiddenCalendarEvents = (db.hiddenCalendarEvents ?? []).filter(
+    (h) => !h.id.startsWith(feedPrefix)
+  );
   clearCalendarFeedCache(req.params.id);
   writeDatabase(db);
   res.json(await buildSnapshot(false));
@@ -1219,6 +1255,51 @@ app.delete('/api/calendar/events/:id', async (req, res) => {
   db.manualEvents = db.manualEvents.filter((e) => e.id !== req.params.id);
   writeDatabase(db);
   res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
+});
+
+app.post('/api/calendar/hidden', async (req, res) => {
+  const { id, scope, title, date, sourceName } = req.body ?? {};
+  const cleanId = String(id ?? '').trim();
+  const cleanTitle = String(title ?? '').trim() || 'Synced event';
+  const cleanScope = scope === 'series' ? 'series' : 'occurrence';
+  if (!cleanId) {
+    res.status(400).json({ error: 'Event ID is required to hide a synced event.' });
+    return;
+  }
+
+  const db = readDatabase();
+  const undoLabel =
+    cleanScope === 'series'
+      ? `Removed all repeats of "${cleanTitle}" from agenda`
+      : `Removed "${cleanTitle}" from agenda`;
+  const undoToken = pushUndoSnapshot(undoLabel, db);
+
+  const existing = db.hiddenCalendarEvents ?? [];
+  if (!existing.some((h) => h.id === cleanId && h.scope === cleanScope)) {
+    existing.unshift({
+      id: cleanId,
+      scope: cleanScope,
+      title: cleanTitle,
+      date: typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : undefined,
+      sourceName: typeof sourceName === 'string' && sourceName.trim() ? sourceName.trim() : undefined,
+      hiddenAt: new Date().toISOString(),
+    });
+  }
+  db.hiddenCalendarEvents = existing;
+  writeDatabase(db);
+  res.json({ ...(await buildSnapshot(false)), undoToken, undoLabel });
+});
+
+app.post('/api/calendar/hidden/restore', async (req, res) => {
+  const { id, all } = req.body ?? {};
+  const db = readDatabase();
+  if (all === true) {
+    db.hiddenCalendarEvents = [];
+  } else if (typeof id === 'string' && id.trim()) {
+    db.hiddenCalendarEvents = (db.hiddenCalendarEvents ?? []).filter((h) => h.id !== id.trim());
+  }
+  writeDatabase(db);
+  res.json(await buildSnapshot(false));
 });
 
 // ---------- HOME & VEHICLE UPKEEP ----------
@@ -1695,6 +1776,7 @@ app.post('/api/reset-sample', async (_req, res) => {
   empty.supplyChainEdges = current.supplyChainEdges;
   empty.calendarFeeds = current.calendarFeeds;
   empty.manualEvents = current.manualEvents;
+  empty.hiddenCalendarEvents = current.hiddenCalendarEvents ?? [];
   empty.upkeepItems = current.upkeepItems;
   empty.recipes = current.recipes;
   empty.shelfItems = current.shelfItems;

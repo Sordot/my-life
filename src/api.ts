@@ -60,6 +60,14 @@ export function clearStoredPasscode(): void {
   }
 }
 
+function getBrowserTimeZone(): string | null {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+  } catch {
+    return null;
+  }
+}
+
 function buildAuthHeaders(extra?: HeadersInit): Headers {
   const headers = new Headers(extra);
   if (!headers.has('Content-Type')) {
@@ -68,6 +76,10 @@ function buildAuthHeaders(extra?: HeadersInit): Headers {
   const passcode = getStoredPasscode();
   if (passcode) {
     headers.set('X-My-Life-Passcode', passcode);
+  }
+  const tz = getBrowserTimeZone();
+  if (tz) {
+    headers.set('X-My-Life-Timezone', tz);
   }
   return headers;
 }
@@ -374,6 +386,24 @@ export const api = {
   deleteCalendarEvent: (id: string) =>
     request<DashboardSnapshot>(`/api/calendar/events/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+
+  hideCalendarEvent: (payload: {
+    id: string;
+    scope?: 'occurrence' | 'series';
+    title: string;
+    date?: string;
+    sourceName?: string;
+  }) =>
+    request<DashboardSnapshot>('/api/calendar/hidden', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  restoreHiddenCalendarEvent: (payload: { id?: string; all?: boolean }) =>
+    request<DashboardSnapshot>('/api/calendar/hidden/restore', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   // Home & Vehicle Upkeep
