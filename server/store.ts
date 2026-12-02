@@ -34,8 +34,23 @@ function getCloudState(): CloudRequestState {
   return cloudRequestStorage.getStore() ?? fallbackCloudState;
 }
 
-function getStrongBlobStore() {
-  return getStore({ name: BLOB_STORE_NAME, consistency: 'strong' });
+function getBlobStore(strong = true) {
+  return strong
+    ? getStore({ name: BLOB_STORE_NAME, consistency: 'strong' })
+    : getStore(BLOB_STORE_NAME);
+}
+
+async function readBlobJson<T>(key: string): Promise<T | null> {
+  try {
+    const store = getBlobStore(true);
+    return (await store.get(key, { type: 'json', consistency: 'strong' })) as T | null;
+  } catch (err) {
+    if (err instanceof Error && err.name === 'BlobsConsistencyError') {
+      const fallbackStore = getBlobStore(false);
+      return (await fallbackStore.get(key, { type: 'json' })) as T | null;
+    }
+    throw err;
+  }
 }
 
 export async function runWithCloudDatabaseContext<T>(fn: () => Promise<T>): Promise<T> {
@@ -368,11 +383,7 @@ function normalizeDatabaseShape(parsed: Partial<AppDatabase>): AppDatabase {
 export async function hydrateCloudDatabase(): Promise<void> {
   if (!isCloudBlobMode()) return;
   const state = getCloudState();
-  const store = getStrongBlobStore();
-  const existing = (await store.get(BLOB_DB_KEY, {
-    type: 'json',
-    consistency: 'strong',
-  })) as Partial<AppDatabase> | null;
+  const existing = await readBlobJson<Partial<AppDatabase>>(BLOB_DB_KEY);
   if (existing && typeof existing === 'object') {
     state.db = normalizeDatabaseShape(existing);
     state.dirty = false;
@@ -383,10 +394,7 @@ export async function hydrateCloudDatabase(): Promise<void> {
 
   if (undoStack.length === 0) {
     try {
-      const savedUndo = (await store.get(BLOB_UNDO_KEY, {
-        type: 'json',
-        consistency: 'strong',
-      })) as UndoEntry | null;
+      const savedUndo = await readBlobJson<UndoEntry>(BLOB_UNDO_KEY);
       if (savedUndo && savedUndo.token && savedUndo.snapshot) {
         undoStack.push(savedUndo);
       }
@@ -402,7 +410,7 @@ export async function flushCloudDatabase(): Promise<void> {
   const state = getCloudState();
   if (!state.dirty && !state.undoDirty) return;
 
-  const store = getStrongBlobStore();
+  const store = getBlobStore(false);
   if (state.dirty && state.db) {
     await store.setJSON(BLOB_DB_KEY, state.db);
     state.dirty = false;
