@@ -66,8 +66,11 @@ const requestTimeZoneStorage = new AsyncLocalStorage<string>();
 app.use(cors());
 app.use(express.json());
 
-// Capture the browser's IANA timezone header so Netlify (UTC) formats calendar events & feed dates in the user's local timezone
-app.use('/api', (req, _res, next) => {
+// Capture the browser's IANA timezone header and prevent stale CDN/browser caching on dynamic /api/* routes
+app.use('/api', (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
   const headerTz = (req.header('x-my-life-timezone') ?? '').trim();
   const validTz = isValidTimeZone(headerTz) ? headerTz : '';
   requestTimeZoneStorage.run(validTz, next);
@@ -268,33 +271,69 @@ app.post('/api/stocks', async (req, res) => {
   try {
     const { symbol, name, type, shares, avgCost, manualPrice, manualChangePercent, notes } =
       req.body ?? {};
-    const cleanSymbol = String(symbol ?? '').trim().toUpperCase();
-    if (!cleanSymbol || !/^[A-Z0-9.-]{1,12}$/.test(cleanSymbol)) {
-      res.status(400).json({ error: 'Please enter a valid stock ticker symbol (e.g. AAPL, VTI).' });
+    const rawSymbols = String(symbol ?? '')
+      .split(/[\s,;]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+
+    const uniqueSymbols = Array.from(new Set(rawSymbols));
+    if (
+      uniqueSymbols.length === 0 ||
+      uniqueSymbols.some((sym) => !/^[A-Z0-9.-]{1,12}$/.test(sym))
+    ) {
+      res.status(400).json({
+        error: 'Please enter one or more valid stock ticker symbols (e.g. AAPL or AAPL, NVDA, VTI).',
+      });
       return;
     }
 
+    const isBatch = uniqueSymbols.length > 1;
+    const stockType = type === 'watching' ? 'watching' : 'holding';
+
+    // Fetch live quotes BEFORE reading/writing the database so concurrent requests never overwrite each other
+    const quotes = await Promise.all(
+      uniqueSymbols.map(async (sym) => [sym, await getQuoteForSymbol(sym, true)] as const)
+    );
+    const quoteBySymbol = new Map(quotes);
+
     const db = readDatabase();
-    const liveQuote = await getQuoteForSymbol(cleanSymbol, true);
+    const nowIso = new Date().toISOString();
 
-    const newStock: StockItem = {
-      id: createId('stk'),
-      symbol: cleanSymbol,
-      name: String(name ?? '').trim() || liveQuote?.name || cleanSymbol,
-      type: type === 'watching' ? 'watching' : 'holding',
-      shares: typeof shares === 'number' && Number.isFinite(shares) ? shares : undefined,
-      avgCost: typeof avgCost === 'number' && Number.isFinite(avgCost) ? avgCost : undefined,
-      manualPrice:
-        typeof manualPrice === 'number' && Number.isFinite(manualPrice) ? manualPrice : undefined,
-      manualChangePercent:
-        typeof manualChangePercent === 'number' && Number.isFinite(manualChangePercent)
-          ? manualChangePercent
-          : undefined,
-      notes: typeof notes === 'string' && notes.trim() ? notes.trim() : undefined,
-      createdAt: new Date().toISOString(),
-    };
+    // Insert in reverse order with unshift so the first typed ticker appears at the top
+    for (const cleanSymbol of [...uniqueSymbols].reverse()) {
+      const liveQuote = quoteBySymbol.get(cleanSymbol) ?? null;
+      const newStock: StockItem = {
+        id: createId('stk'),
+        symbol: cleanSymbol,
+        name: (!isBatch ? String(name ?? '').trim() : '') || liveQuote?.name || cleanSymbol,
+        type: stockType,
+        shares:
+          !isBatch && stockType === 'holding' && typeof shares === 'number' && Number.isFinite(shares)
+            ? shares
+            : undefined,
+        avgCost:
+          !isBatch &&
+          stockType === 'holding' &&
+          typeof avgCost === 'number' &&
+          Number.isFinite(avgCost)
+            ? avgCost
+            : undefined,
+        manualPrice:
+          !isBatch && typeof manualPrice === 'number' && Number.isFinite(manualPrice)
+            ? manualPrice
+            : undefined,
+        manualChangePercent:
+          !isBatch &&
+          typeof manualChangePercent === 'number' &&
+          Number.isFinite(manualChangePercent)
+            ? manualChangePercent
+            : undefined,
+        notes: typeof notes === 'string' && notes.trim() ? notes.trim() : undefined,
+        createdAt: nowIso,
+      };
+      db.stocks.unshift(newStock);
+    }
 
-    db.stocks.unshift(newStock);
     db.settings.isSampleData = false;
     writeDatabase(db);
 
@@ -306,36 +345,85 @@ app.post('/api/stocks', async (req, res) => {
 });
 
 app.patch('/api/stocks/:id', async (req, res) => {
-  const db = readDatabase();
-  const stock = db.stocks.find((s) => s.id === req.params.id);
-  if (!stock) {
-    res.status(404).json({ error: 'Stock not found' });
-    return;
+  try {
+    const { symbol, name, type, shares, avgCost, manualPrice, manualChangePercent, notes } =
+      req.body ?? {};
+
+    const cleanedNewSymbol =
+      typeof symbol === 'string' && symbol.trim() ? symbol.trim().toUpperCase() : undefined;
+    if (cleanedNewSymbol && !/^[A-Z0-9.-]{1,12}$/.test(cleanedNewSymbol)) {
+      res.status(400).json({ error: 'Please enter a valid stock ticker symbol (e.g. AAPL, VTI).' });
+      return;
+    }
+
+    const initialDb = readDatabase();
+    const initialStock = initialDb.stocks.find((s) => s.id === req.params.id);
+    if (!initialStock) {
+      res.status(404).json({ error: 'Stock not found' });
+      return;
+    }
+
+    const symbolChanged = Boolean(cleanedNewSymbol && cleanedNewSymbol !== initialStock.symbol);
+    const refreshedQuote = symbolChanged
+      ? await getQuoteForSymbol(cleanedNewSymbol!, true)
+      : null;
+
+    // Re-read fresh DB after any async quote lookup so concurrent mutations aren't clobbered
+    const db = readDatabase();
+    const stock = db.stocks.find((s) => s.id === req.params.id);
+    if (!stock) {
+      res.status(404).json({ error: 'Stock not found' });
+      return;
+    }
+
+    const prevSymbol = stock.symbol;
+    const prevName = stock.name;
+
+    if (cleanedNewSymbol) {
+      stock.symbol = cleanedNewSymbol;
+    }
+    if (typeof name === 'string') {
+      const trimmedName = name.trim();
+      if (symbolChanged && (!trimmedName || trimmedName === prevName || trimmedName === prevSymbol)) {
+        stock.name = refreshedQuote?.name || stock.symbol;
+      } else {
+        stock.name = trimmedName || refreshedQuote?.name || stock.symbol;
+      }
+    } else if (symbolChanged) {
+      stock.name = refreshedQuote?.name || stock.symbol;
+    }
+
+    if (type === 'holding' || type === 'watching') {
+      stock.type = type;
+      if (type === 'watching') {
+        stock.shares = undefined;
+        stock.avgCost = undefined;
+      }
+    }
+
+    if (stock.type === 'holding') {
+      if (shares === null || shares === '') stock.shares = undefined;
+      else if (typeof shares === 'number' && Number.isFinite(shares)) stock.shares = shares;
+      if (avgCost === null || avgCost === '') stock.avgCost = undefined;
+      else if (typeof avgCost === 'number' && Number.isFinite(avgCost)) stock.avgCost = avgCost;
+    }
+
+    if (manualPrice === null || manualPrice === '') stock.manualPrice = undefined;
+    else if (typeof manualPrice === 'number' && Number.isFinite(manualPrice))
+      stock.manualPrice = manualPrice;
+    if (manualChangePercent === null || manualChangePercent === '')
+      stock.manualChangePercent = undefined;
+    else if (typeof manualChangePercent === 'number' && Number.isFinite(manualChangePercent))
+      stock.manualChangePercent = manualChangePercent;
+    if (notes === null) stock.notes = undefined;
+    else if (typeof notes === 'string') stock.notes = notes.trim() || undefined;
+
+    writeDatabase(db);
+    res.json(await buildSnapshot(false));
+  } catch (err) {
+    console.error('Failed to update stock:', err);
+    res.status(500).json({ error: 'Failed to update stock' });
   }
-
-  const { symbol, name, type, shares, avgCost, manualPrice, manualChangePercent, notes } =
-    req.body ?? {};
-
-  if (typeof symbol === 'string' && symbol.trim()) {
-    stock.symbol = symbol.trim().toUpperCase();
-  }
-  if (typeof name === 'string') stock.name = name.trim() || stock.symbol;
-  if (type === 'holding' || type === 'watching') stock.type = type;
-  if (shares === null || shares === '') stock.shares = undefined;
-  else if (typeof shares === 'number' && Number.isFinite(shares)) stock.shares = shares;
-  if (avgCost === null || avgCost === '') stock.avgCost = undefined;
-  else if (typeof avgCost === 'number' && Number.isFinite(avgCost)) stock.avgCost = avgCost;
-  if (manualPrice === null || manualPrice === '') stock.manualPrice = undefined;
-  else if (typeof manualPrice === 'number' && Number.isFinite(manualPrice))
-    stock.manualPrice = manualPrice;
-  if (manualChangePercent === null || manualChangePercent === '')
-    stock.manualChangePercent = undefined;
-  else if (typeof manualChangePercent === 'number' && Number.isFinite(manualChangePercent))
-    stock.manualChangePercent = manualChangePercent;
-  if (typeof notes === 'string') stock.notes = notes.trim() || undefined;
-
-  writeDatabase(db);
-  res.json(await buildSnapshot(false));
 });
 
 app.delete('/api/stocks/:id', async (req, res) => {

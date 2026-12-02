@@ -73,6 +73,11 @@ export function App() {
   const [undoToast, setUndoToast] = useState<{ token: string; label: string } | null>(null);
   const undoTimerRef = useRef<number | null>(null);
 
+  // Serialize mutations and prevent stale GET /api/dashboard responses from overwriting newer edits
+  const mutationQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const inFlightMutationsRef = useRef(0);
+  const stateVersionRef = useRef(0);
+
   const navigateToModule = useCallback((target: ModuleTarget) => {
     switch (target) {
       case 'agenda':
@@ -121,6 +126,7 @@ export function App() {
   }, [theme]);
 
   const loadDashboard = useCallback(async (forceRefresh = false) => {
+    const startVersion = stateVersionRef.current;
     try {
       setError(null);
       const auth = await api.getAuthStatus().catch(() => ({ protected: false, authenticated: true }));
@@ -132,7 +138,10 @@ export function App() {
       }
       setLocked(false);
       const snapshot = await api.getDashboard(forceRefresh);
-      setData(snapshot);
+      // Ignore stale GET if any mutation started or finished while this fetch was in flight
+      if (inFlightMutationsRef.current === 0 && stateVersionRef.current === startVersion) {
+        setData(snapshot);
+      }
     } catch (err) {
       if (err instanceof AuthRequiredError) {
         setAuthProtected(true);
@@ -228,23 +237,49 @@ export function App() {
     setUndoToast(null);
   }, []);
 
-  const runMutation = async (fn: () => Promise<DashboardSnapshot>) => {
-    try {
-      setError(null);
-      const updated = await fn();
-      setData(updated);
-      if (updated.undoToken && updated.undoLabel) {
-        showUndoToast(updated.undoToken, updated.undoLabel);
-      }
-    } catch (err) {
-      if (err instanceof AuthRequiredError) {
-        setAuthProtected(true);
-        setLocked(true);
-        return;
-      }
-      setError(err instanceof Error ? err.message : 'Something went wrong.');
-    }
-  };
+  const runMutationWithStatus = useCallback(
+    (fn: () => Promise<DashboardSnapshot>): Promise<boolean> => {
+      const task = async (): Promise<boolean> => {
+        inFlightMutationsRef.current += 1;
+        stateVersionRef.current += 1;
+        try {
+          setError(null);
+          const updated = await fn();
+          stateVersionRef.current += 1;
+          setData(updated);
+          if (updated.undoToken && updated.undoLabel) {
+            showUndoToast(updated.undoToken, updated.undoLabel);
+          }
+          return true;
+        } catch (err) {
+          if (err instanceof AuthRequiredError) {
+            setAuthProtected(true);
+            setLocked(true);
+            return false;
+          }
+          setError(err instanceof Error ? err.message : 'Something went wrong.');
+          return false;
+        } finally {
+          inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
+        }
+      };
+
+      const queued = mutationQueueRef.current.then(task, task);
+      mutationQueueRef.current = queued.then(
+        () => undefined,
+        () => undefined
+      );
+      return queued;
+    },
+    [showUndoToast]
+  );
+
+  const runMutation = useCallback(
+    async (fn: () => Promise<DashboardSnapshot>): Promise<void> => {
+      await runMutationWithStatus(fn);
+    },
+    [runMutationWithStatus]
+  );
 
   const handleLockDashboard = useCallback(() => {
     clearStoredPasscode();
@@ -473,11 +508,11 @@ export function App() {
                     onChangeSubView={setStocksSubView}
                     onOpenResearch={openStockResearch}
                     onRefreshQuotes={() => void handleRefreshAll()}
-                    onAddStock={(payload) => runMutation(() => api.addStock(payload))}
+                    onAddStock={(payload) => runMutationWithStatus(() => api.addStock(payload))}
                     onUpdateStock={(id, payload) =>
-                      runMutation(() => api.updateStock(id, payload))
+                      runMutationWithStatus(() => api.updateStock(id, payload))
                     }
-                    onDeleteStock={(id) => runMutation(() => api.deleteStock(id))}
+                    onDeleteStock={(id) => runMutationWithStatus(() => api.deleteStock(id))}
                     onUpdateThreshold={(threshold) =>
                       runMutation(() =>
                         api.updateSettings({ stockAlertThresholdPercent: threshold })

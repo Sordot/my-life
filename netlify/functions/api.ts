@@ -2,7 +2,7 @@ import type { HandlerContext, HandlerEvent } from '@netlify/functions';
 import serverless from 'serverless-http';
 import { connectLambda } from '@netlify/blobs';
 import { app } from '../../server/index.js';
-import { flushCloudDatabase, hydrateCloudDatabase } from '../../server/store.js';
+import { runWithCloudDatabaseContext } from '../../server/store.js';
 
 const serverlessApp = serverless(app);
 
@@ -18,13 +18,6 @@ export const handler = async (event: HandlerEvent, context: HandlerContext) => {
       : `/api${rest.startsWith('/') ? rest : `/${rest}`}`;
   }
 
-  // Hydrate latest database from Netlify Blobs before handling the Express route
-  await hydrateCloudDatabase();
-
-  const response = await serverlessApp(event, context);
-
-  // Flush any database or undo mutations to Netlify Blobs before returning the response
-  await flushCloudDatabase();
-
-  return response;
+  // Run each request inside an isolated, strongly-consistent Netlify Blobs context
+  return await runWithCloudDatabaseContext(() => serverlessApp(event, context));
 };

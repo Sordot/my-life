@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { getStore } from '@netlify/blobs';
 import type { AppDatabase } from '../shared/types.js';
 
@@ -14,9 +15,38 @@ export function isCloudBlobMode(): boolean {
   return Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME);
 }
 
-let cloudDbCache: AppDatabase | null = null;
-let cloudDbDirty = false;
-let cloudUndoDirty = false;
+interface CloudRequestState {
+  db: AppDatabase | null;
+  dirty: boolean;
+  undoDirty: boolean;
+}
+
+const cloudRequestStorage = new AsyncLocalStorage<CloudRequestState>();
+
+// Fallback state when cloud mode runs outside runWithCloudDatabaseContext
+const fallbackCloudState: CloudRequestState = {
+  db: null,
+  dirty: false,
+  undoDirty: false,
+};
+
+function getCloudState(): CloudRequestState {
+  return cloudRequestStorage.getStore() ?? fallbackCloudState;
+}
+
+function getStrongBlobStore() {
+  return getStore({ name: BLOB_STORE_NAME, consistency: 'strong' });
+}
+
+export async function runWithCloudDatabaseContext<T>(fn: () => Promise<T>): Promise<T> {
+  const state: CloudRequestState = { db: null, dirty: false, undoDirty: false };
+  return await cloudRequestStorage.run(state, async () => {
+    await hydrateCloudDatabase();
+    const result = await fn();
+    await flushCloudDatabase();
+    return result;
+  });
+}
 
 export function createId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(5).toString('hex')}`;
@@ -337,19 +367,26 @@ function normalizeDatabaseShape(parsed: Partial<AppDatabase>): AppDatabase {
 
 export async function hydrateCloudDatabase(): Promise<void> {
   if (!isCloudBlobMode()) return;
-  const store = getStore(BLOB_STORE_NAME);
-  const existing = (await store.get(BLOB_DB_KEY, { type: 'json' })) as Partial<AppDatabase> | null;
+  const state = getCloudState();
+  const store = getStrongBlobStore();
+  const existing = (await store.get(BLOB_DB_KEY, {
+    type: 'json',
+    consistency: 'strong',
+  })) as Partial<AppDatabase> | null;
   if (existing && typeof existing === 'object') {
-    cloudDbCache = normalizeDatabaseShape(existing);
-    cloudDbDirty = false;
+    state.db = normalizeDatabaseShape(existing);
+    state.dirty = false;
   } else {
-    cloudDbCache = createDefaultSeedData();
-    cloudDbDirty = true;
+    state.db = createDefaultSeedData();
+    state.dirty = true;
   }
 
   if (undoStack.length === 0) {
     try {
-      const savedUndo = (await store.get(BLOB_UNDO_KEY, { type: 'json' })) as UndoEntry | null;
+      const savedUndo = (await store.get(BLOB_UNDO_KEY, {
+        type: 'json',
+        consistency: 'strong',
+      })) as UndoEntry | null;
       if (savedUndo && savedUndo.token && savedUndo.snapshot) {
         undoStack.push(savedUndo);
       }
@@ -357,36 +394,38 @@ export async function hydrateCloudDatabase(): Promise<void> {
       // ignore undo hydration failures
     }
   }
-  cloudUndoDirty = false;
+  state.undoDirty = false;
 }
 
 export async function flushCloudDatabase(): Promise<void> {
   if (!isCloudBlobMode()) return;
-  if (!cloudDbDirty && !cloudUndoDirty) return;
+  const state = getCloudState();
+  if (!state.dirty && !state.undoDirty) return;
 
-  const store = getStore(BLOB_STORE_NAME);
-  if (cloudDbDirty && cloudDbCache) {
-    await store.setJSON(BLOB_DB_KEY, cloudDbCache);
-    cloudDbDirty = false;
+  const store = getStrongBlobStore();
+  if (state.dirty && state.db) {
+    await store.setJSON(BLOB_DB_KEY, state.db);
+    state.dirty = false;
   }
-  if (cloudUndoDirty) {
+  if (state.undoDirty) {
     const latest = undoStack[undoStack.length - 1] ?? null;
     if (latest) {
       await store.setJSON(BLOB_UNDO_KEY, latest);
     } else {
       await store.delete(BLOB_UNDO_KEY);
     }
-    cloudUndoDirty = false;
+    state.undoDirty = false;
   }
 }
 
 export function readDatabase(): AppDatabase {
   if (isCloudBlobMode()) {
-    if (!cloudDbCache) {
-      cloudDbCache = createDefaultSeedData();
-      cloudDbDirty = true;
+    const state = getCloudState();
+    if (!state.db) {
+      state.db = createDefaultSeedData();
+      state.dirty = true;
     }
-    return structuredClone(cloudDbCache);
+    return structuredClone(state.db);
   }
 
   ensureDataDir();
@@ -458,8 +497,9 @@ export function normalizeBackupPayload(raw: unknown): AppDatabase {
 
 export function writeDatabase(db: AppDatabase): void {
   if (isCloudBlobMode()) {
-    cloudDbCache = structuredClone(db);
-    cloudDbDirty = true;
+    const state = getCloudState();
+    state.db = structuredClone(db);
+    state.dirty = true;
     return;
   }
   ensureDataDir();
@@ -486,7 +526,7 @@ export function pushUndoSnapshot(label: string, db: AppDatabase): string {
   if (undoStack.length > MAX_UNDO_ENTRIES) {
     undoStack.shift();
   }
-  cloudUndoDirty = true;
+  getCloudState().undoDirty = true;
   return token;
 }
 
@@ -496,10 +536,10 @@ export function popUndoSnapshot(token?: string): { label: string; db: AppDatabas
     const idx = undoStack.findIndex((e) => e.token === token);
     if (idx < 0) return null;
     const [entry] = undoStack.splice(idx, 1);
-    cloudUndoDirty = true;
+    getCloudState().undoDirty = true;
     return { label: entry.label, db: entry.snapshot };
   }
   const entry = undoStack.pop()!;
-  cloudUndoDirty = true;
+  getCloudState().undoDirty = true;
   return { label: entry.label, db: entry.snapshot };
 }

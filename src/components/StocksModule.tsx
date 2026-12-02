@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -49,9 +49,9 @@ interface StocksModuleProps {
     avgCost?: number;
     manualPrice?: number;
     notes?: string;
-  }) => Promise<void>;
-  onUpdateStock: (id: string, payload: Record<string, unknown>) => Promise<void>;
-  onDeleteStock: (id: string) => Promise<void>;
+  }) => Promise<boolean | void>;
+  onUpdateStock: (id: string, payload: Record<string, unknown>) => Promise<boolean | void>;
+  onDeleteStock: (id: string) => Promise<boolean | void>;
   onUpdateThreshold?: (threshold: number) => Promise<void>;
 }
 
@@ -115,9 +115,30 @@ export function StocksModule({
   const [manualPrice, setManualPrice] = useState('');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [filterType, setFilterType] = useState<'all' | 'holding' | 'watching'>('all');
   const [sortKey, setSortKey] = useState<StockSortKey | null>(null);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+
+  // If the stock currently open in the edit form disappears (e.g. deleted or undone), clear edit state
+  useEffect(() => {
+    if (editingId && !stocks.some((s) => s.id === editingId)) {
+      setEditingId(null);
+      setShowForm(false);
+    }
+  }, [editingId, stocks]);
+
+  const parsedAddSymbols = !editingId
+    ? Array.from(
+        new Set(
+          symbol
+            .split(/[\s,;]+/)
+            .map((s) => s.trim().toUpperCase())
+            .filter(Boolean)
+        )
+      )
+    : [];
+  const isMultiTickerAdd = !editingId && parsedAddSymbols.length > 1;
 
   const toggleSort = (key: StockSortKey) => {
     if (sortKey === key) {
@@ -158,15 +179,19 @@ export function StocksModule({
       })
     : filteredStocks;
 
-  const resetForm = () => {
+  const clearFormFields = (keepType = false) => {
     setSymbol('');
     setName('');
-    setType('holding');
+    if (!keepType) setType('holding');
     setShares('');
     setAvgCost('');
     setManualPrice('');
     setNotes('');
     setEditingId(null);
+  };
+
+  const resetForm = () => {
+    clearFormFields(false);
     setShowForm(false);
   };
 
@@ -182,33 +207,71 @@ export function StocksModule({
     setShowForm(true);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!symbol.trim()) return;
+  const parseOptionalNumber = (raw: string): number | undefined => {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : undefined;
+  };
+
+  const submitStock = async (keepOpenAfterAdd: boolean) => {
+    if (!symbol.trim() || submitting) return;
     setSubmitting(true);
     try {
-      const payload = {
-        symbol: symbol.trim().toUpperCase(),
-        name: name.trim() || undefined,
-        type,
-        shares: shares.trim() ? Number(shares) : undefined,
-        avgCost: avgCost.trim() ? Number(avgCost) : undefined,
-        manualPrice: manualPrice.trim() ? Number(manualPrice) : undefined,
-        notes: notes.trim() || undefined,
-      };
+      const parsedShares = type === 'holding' ? parseOptionalNumber(shares) : undefined;
+      const parsedAvgCost = type === 'holding' ? parseOptionalNumber(avgCost) : undefined;
+      const parsedManualPrice = parseOptionalNumber(manualPrice);
+
+      let ok: boolean | void;
       if (editingId) {
-        await onUpdateStock(editingId, {
-          ...payload,
-          shares: shares.trim() ? Number(shares) : null,
-          avgCost: avgCost.trim() ? Number(avgCost) : null,
-          manualPrice: manualPrice.trim() ? Number(manualPrice) : null,
+        ok = await onUpdateStock(editingId, {
+          symbol: symbol.trim().toUpperCase(),
+          name: name.trim(),
+          type,
+          shares: type === 'holding' ? (parsedShares ?? null) : null,
+          avgCost: type === 'holding' ? (parsedAvgCost ?? null) : null,
+          manualPrice: parsedManualPrice ?? null,
+          notes: notes.trim(),
         });
       } else {
-        await onAddStock(payload);
+        ok = await onAddStock({
+          symbol: symbol.trim().toUpperCase(),
+          name: isMultiTickerAdd ? undefined : name.trim() || undefined,
+          type,
+          shares: isMultiTickerAdd ? undefined : parsedShares,
+          avgCost: isMultiTickerAdd ? undefined : parsedAvgCost,
+          manualPrice: isMultiTickerAdd ? undefined : parsedManualPrice,
+          notes: notes.trim() || undefined,
+        });
       }
-      resetForm();
+
+      if (ok !== false) {
+        if (!editingId && keepOpenAfterAdd) {
+          clearFormFields(true);
+        } else {
+          resetForm();
+        }
+      }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitStock(false);
+  };
+
+  const handleDelete = async (stockId: string) => {
+    if (deletingId === stockId) return;
+    setDeletingId(stockId);
+    try {
+      if (editingId === stockId) {
+        resetForm();
+      }
+      await onDeleteStock(stockId);
+    } finally {
+      setDeletingId((prev) => (prev === stockId ? null : prev));
     }
   };
 
@@ -407,25 +470,27 @@ export function StocksModule({
 
           <div className="form-grid">
             <div className="field">
-              <label>Ticker Symbol *</label>
+              <label>{editingId ? 'Ticker Symbol *' : 'Ticker Symbol(s) *'}</label>
               <input
                 className="input"
-                placeholder="e.g. AAPL, VTI"
+                placeholder={editingId ? 'e.g. AAPL' : 'e.g. AAPL or AAPL, NVDA, VTI'}
                 value={symbol}
                 onChange={(e) => setSymbol(e.target.value.toUpperCase())}
                 required
               />
             </div>
-            <div className="field">
-              <label>Company Name (auto-filled)</label>
-              <input
-                className="input"
-                placeholder="Optional"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-            </div>
-            {type === 'holding' && (
+            {!isMultiTickerAdd && (
+              <div className="field">
+                <label>Company Name (auto-filled)</label>
+                <input
+                  className="input"
+                  placeholder="Optional"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
+              </div>
+            )}
+            {type === 'holding' && !isMultiTickerAdd && (
               <>
                 <div className="field">
                   <label>Shares (optional)</label>
@@ -453,18 +518,20 @@ export function StocksModule({
                 </div>
               </>
             )}
-            <div className="field">
-              <label>Fallback Price ($) (optional)</label>
-              <input
-                className="input"
-                type="number"
-                step="any"
-                min="0"
-                placeholder="Used if offline"
-                value={manualPrice}
-                onChange={(e) => setManualPrice(e.target.value)}
-              />
-            </div>
+            {!isMultiTickerAdd && (
+              <div className="field">
+                <label>Fallback Price ($) (optional)</label>
+                <input
+                  className="input"
+                  type="number"
+                  step="any"
+                  min="0"
+                  placeholder="Used if offline"
+                  value={manualPrice}
+                  onChange={(e) => setManualPrice(e.target.value)}
+                />
+              </div>
+            )}
             <div className="field">
               <label>Notes</label>
               <input
@@ -476,12 +543,35 @@ export function StocksModule({
             </div>
           </div>
 
+          {isMultiTickerAdd && (
+            <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+              Adding <strong>{parsedAddSymbols.length}</strong> tickers at once ({parsedAddSymbols.join(', ')}).
+              You can edit shares &amp; avg cost per position right after adding.
+            </div>
+          )}
+
           <div className="form-actions">
             <button type="button" className="btn btn-ghost btn-sm" onClick={resetForm}>
               Cancel
             </button>
+            {!editingId && !isMultiTickerAdd && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={submitting || !symbol.trim()}
+                onClick={() => void submitStock(true)}
+              >
+                {submitting ? 'Saving…' : 'Add & Add Another'}
+              </button>
+            )}
             <button type="submit" className="btn btn-primary btn-sm" disabled={submitting}>
-              {submitting ? 'Saving…' : editingId ? 'Save Changes' : 'Add Ticker'}
+              {submitting
+                ? 'Saving…'
+                : editingId
+                  ? 'Save Changes'
+                  : isMultiTickerAdd
+                    ? `Add ${parsedAddSymbols.length} Tickers`
+                    : 'Add Ticker'}
             </button>
           </div>
         </form>
@@ -748,7 +838,8 @@ export function StocksModule({
                             <button
                               type="button"
                               className="btn-danger-ghost"
-                              onClick={() => void onDeleteStock(stock.id)}
+                              disabled={deletingId === stock.id}
+                              onClick={() => void handleDelete(stock.id)}
                               title="Remove ticker"
                             >
                               <Trash2 size={14} />
