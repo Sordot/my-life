@@ -262,6 +262,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  updateStore: (storeId: string, payload: { name?: string; color?: string }) =>
+    request<DashboardSnapshot>(`/api/groceries/stores/${encodeURIComponent(storeId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
   deleteStore: (storeId: string) =>
     request<DashboardSnapshot>(`/api/groceries/stores/${encodeURIComponent(storeId)}`, {
       method: 'DELETE',
@@ -381,6 +387,12 @@ export const api = {
   }) =>
     request<DashboardSnapshot>('/api/calendar/events', {
       method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateCalendarEvent: (id: string, payload: Record<string, unknown>) =>
+    request<DashboardSnapshot>(`/api/calendar/events/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 

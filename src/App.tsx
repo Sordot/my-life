@@ -25,7 +25,7 @@ import { ShelfModule } from './components/ShelfModule';
 import { WeekGlanceStrip } from './components/WeekGlanceStrip';
 import { CommandPalette } from './components/CommandPalette';
 import { SettingsModal } from './components/SettingsModal';
-import { UndoToast } from './components/UndoToast';
+import { UndoToast, type FloatingToast } from './components/UndoToast';
 
 function getInitialTheme(): 'light' | 'dark' {
   const saved = localStorage.getItem('my-life-theme');
@@ -67,11 +67,11 @@ export function App() {
   const [researchSymbol, setResearchSymbol] = useState<string | undefined>(undefined);
   const [theme, setTheme] = useState<'light' | 'dark'>(getInitialTheme);
 
-  // Global overlays & undo toast
+  // Global overlays & unified floating toast (Undo / Confirmations / Errors)
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [undoToast, setUndoToast] = useState<{ token: string; label: string } | null>(null);
-  const undoTimerRef = useRef<number | null>(null);
+  const [floatingToast, setFloatingToast] = useState<FloatingToast | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   // Serialize mutations and prevent stale GET /api/dashboard responses from overwriting newer edits
   const mutationQueueRef = useRef<Promise<unknown>>(Promise.resolve());
@@ -220,25 +220,33 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [paletteOpen, settingsOpen]);
 
-  const showUndoToast = useCallback((token: string, label: string) => {
-    if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
-    setUndoToast({ token, label });
-    undoTimerRef.current = window.setTimeout(() => {
-      setUndoToast(null);
-      undoTimerRef.current = null;
-    }, 5500);
+  const dismissFloatingToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setFloatingToast(null);
   }, []);
 
-  const dismissUndoToast = useCallback(() => {
-    if (undoTimerRef.current) {
-      window.clearTimeout(undoTimerRef.current);
-      undoTimerRef.current = null;
-    }
-    setUndoToast(null);
-  }, []);
+  const showFloatingToast = useCallback(
+    (next: FloatingToast, autoHideMs?: number) => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      setFloatingToast(next);
+      if (autoHideMs && autoHideMs > 0) {
+        toastTimerRef.current = window.setTimeout(() => {
+          setFloatingToast(null);
+          toastTimerRef.current = null;
+        }, autoHideMs);
+      }
+    },
+    []
+  );
 
   const runMutationWithStatus = useCallback(
-    (fn: () => Promise<DashboardSnapshot>): Promise<boolean> => {
+    (fn: () => Promise<DashboardSnapshot>, successMessage?: string): Promise<boolean> => {
       const task = async (): Promise<boolean> => {
         inFlightMutationsRef.current += 1;
         stateVersionRef.current += 1;
@@ -248,7 +256,20 @@ export function App() {
           stateVersionRef.current += 1;
           setData(updated);
           if (updated.undoToken && updated.undoLabel) {
-            showUndoToast(updated.undoToken, updated.undoLabel);
+            showFloatingToast(
+              {
+                kind: 'undo',
+                id: updated.undoToken,
+                label: updated.undoLabel,
+                token: updated.undoToken,
+              },
+              5500
+            );
+          } else if (successMessage) {
+            showFloatingToast(
+              { kind: 'success', id: `${Date.now()}`, label: successMessage },
+              2800
+            );
           }
           return true;
         } catch (err) {
@@ -257,7 +278,9 @@ export function App() {
             setLocked(true);
             return false;
           }
-          setError(err instanceof Error ? err.message : 'Something went wrong.');
+          const msg = err instanceof Error ? err.message : 'Something went wrong.';
+          setError(msg);
+          showFloatingToast({ kind: 'error', id: `err_${Date.now()}`, label: msg });
           return false;
         } finally {
           inFlightMutationsRef.current = Math.max(0, inFlightMutationsRef.current - 1);
@@ -271,12 +294,12 @@ export function App() {
       );
       return queued;
     },
-    [showUndoToast]
+    [showFloatingToast]
   );
 
   const runMutation = useCallback(
-    async (fn: () => Promise<DashboardSnapshot>): Promise<void> => {
-      await runMutationWithStatus(fn);
+    async (fn: () => Promise<DashboardSnapshot>, successMessage?: string): Promise<void> => {
+      await runMutationWithStatus(fn, successMessage);
     },
     [runMutationWithStatus]
   );
@@ -288,14 +311,14 @@ export function App() {
   }, []);
 
   const handleUndo = async (token: string) => {
-    dismissUndoToast();
-    await runMutation(() => api.undoLastDelete(token));
+    dismissFloatingToast();
+    await runMutation(() => api.undoLastDelete(token), 'Action undone');
   };
 
   const handleRefreshAll = async () => {
     setRefreshing(true);
     try {
-      await runMutation(() => api.refreshQuotes());
+      await runMutation(() => api.refreshQuotes(), 'Dashboard synced');
     } finally {
       setRefreshing(false);
     }
@@ -458,19 +481,31 @@ export function App() {
                 subscriptions={data.subscriptions}
                 upkeepItems={data.upkeepItems}
                 onNavigateModule={navigateToModule}
-                onAddFeed={(payload) => runMutation(() => api.addCalendarFeed(payload))}
+                onAddFeed={(payload) =>
+                  runMutationWithStatus(() => api.addCalendarFeed(payload), 'Calendar feed connected')
+                }
                 onToggleFeed={(id, enabled) =>
                   runMutation(() => api.updateCalendarFeed(id, { enabled }))
                 }
                 onDeleteFeed={(id) => runMutation(() => api.deleteCalendarFeed(id))}
-                onRefreshFeeds={() => runMutation(() => api.refreshCalendarFeeds())}
-                onAddEvent={(payload) => runMutation(() => api.addCalendarEvent(payload))}
+                onRefreshFeeds={() =>
+                  runMutation(() => api.refreshCalendarFeeds(), 'Calendars synced')
+                }
+                onAddEvent={(payload) =>
+                  runMutationWithStatus(() => api.addCalendarEvent(payload), 'Event added')
+                }
+                onUpdateEvent={(id, payload) =>
+                  runMutationWithStatus(() => api.updateCalendarEvent(id, payload), 'Event saved')
+                }
                 onDeleteEvent={(id) => runMutation(() => api.deleteCalendarEvent(id))}
                 onHideSyncedEvent={(payload) =>
                   runMutation(() => api.hideCalendarEvent(payload))
                 }
                 onRestoreHiddenEvent={(payload) =>
-                  runMutation(() => api.restoreHiddenCalendarEvent(payload))
+                  runMutation(
+                    () => api.restoreHiddenCalendarEvent(payload),
+                    payload.all ? 'Restored all hidden events' : 'Event restored to agenda'
+                  )
                 }
               />
             )}
@@ -577,11 +612,20 @@ export function App() {
                 {lifeSub === 'todos' ? (
                   <TodoModule
                     todos={data.todos}
-                    onAdd={(payload) => runMutation(() => api.addTodo(payload))}
-                    onUpdate={(id, payload) => runMutation(() => api.updateTodo(id, payload))}
-                    onSnooze={(id, days) => runMutation(() => api.snoozeTodo(id, days))}
+                    onAdd={(payload) => runMutationWithStatus(() => api.addTodo(payload))}
+                    onUpdate={(id, payload, toastMsg) =>
+                      runMutationWithStatus(() => api.updateTodo(id, payload), toastMsg)
+                    }
+                    onSnooze={(id, days) =>
+                      runMutation(
+                        () => api.snoozeTodo(id, days),
+                        `Snoozed +${days} ${days === 1 ? 'day' : 'days'}`
+                      )
+                    }
                     onDelete={(id) => runMutation(() => api.deleteTodo(id))}
-                    onClearCompleted={() => runMutation(() => api.clearCompletedTodos())}
+                    onClearCompleted={() =>
+                      runMutation(() => api.clearCompletedTodos(), 'Cleared completed tasks')
+                    }
                   />
                 ) : (
                   <UpkeepModule
@@ -637,32 +681,51 @@ export function App() {
                 {kitchenSub === 'groceries' ? (
                   <GroceryModule
                     stores={data.groceryStores}
-                    onAddStore={(payload) => runMutation(() => api.addStore(payload))}
+                    onAddStore={(payload) =>
+                      runMutationWithStatus(() => api.addStore(payload), 'Store added')
+                    }
+                    onUpdateStore={(id, payload) =>
+                      runMutationWithStatus(() => api.updateStore(id, payload), 'Store updated')
+                    }
                     onDeleteStore={(id) => runMutation(() => api.deleteStore(id))}
                     onAddItem={(storeId, payload) =>
-                      runMutation(() => api.addGroceryItem(storeId, payload))
+                      runMutationWithStatus(() => api.addGroceryItem(storeId, payload))
                     }
                     onToggleItem={(storeId, itemId, checked) =>
                       runMutation(() => api.updateGroceryItem(storeId, itemId, { checked }))
                     }
+                    onUpdateItem={(storeId, itemId, payload) =>
+                      runMutationWithStatus(
+                        () => api.updateGroceryItem(storeId, itemId, payload),
+                        'Item updated'
+                      )
+                    }
                     onMoveItem={(storeId, itemId, targetStoreId) =>
-                      runMutation(() => api.moveGroceryItem(storeId, itemId, targetStoreId))
+                      runMutation(
+                        () => api.moveGroceryItem(storeId, itemId, targetStoreId),
+                        'Item moved'
+                      )
                     }
                     onDeleteItem={(storeId, itemId) =>
                       runMutation(() => api.deleteGroceryItem(storeId, itemId))
                     }
                     onClearChecked={(storeId) =>
-                      runMutation(() => api.clearCheckedGroceries(storeId))
+                      runMutation(() => api.clearCheckedGroceries(storeId), 'Cleared checked items')
                     }
                   />
                 ) : (
                   <RecipesModule
                     recipes={data.recipes}
                     groceryStores={data.groceryStores}
-                    onAdd={(payload) => runMutation(() => api.addRecipe(payload))}
-                    onUpdate={(id, payload) => runMutation(() => api.updateRecipe(id, payload))}
+                    onAdd={(payload) => runMutation(() => api.addRecipe(payload), 'Recipe saved')}
+                    onUpdate={(id, payload) =>
+                      runMutation(() => api.updateRecipe(id, payload), 'Recipe updated')
+                    }
                     onSendToGroceries={(id, payload) =>
-                      runMutation(() => api.sendRecipeToGroceries(id, payload))
+                      runMutation(
+                        () => api.sendRecipeToGroceries(id, payload),
+                        'Ingredients sent to groceries'
+                      )
                     }
                     onDelete={(id) => runMutation(() => api.deleteRecipe(id))}
                   />
@@ -673,8 +736,10 @@ export function App() {
             {activeTab === 'shelf' && (
               <ShelfModule
                 items={data.shelfItems}
-                onAdd={(payload) => runMutation(() => api.addShelfItem(payload))}
-                onUpdate={(id, payload) => runMutation(() => api.updateShelfItem(id, payload))}
+                onAdd={(payload) => runMutationWithStatus(() => api.addShelfItem(payload))}
+                onUpdate={(id, payload, toastMsg) =>
+                  runMutationWithStatus(() => api.updateShelfItem(id, payload), toastMsg)
+                }
                 onDelete={(id) => runMutation(() => api.deleteShelfItem(id))}
               />
             )}
@@ -713,17 +778,20 @@ export function App() {
           authProtected={authProtected}
           onLockDashboard={handleLockDashboard}
           onClose={() => setSettingsOpen(false)}
-          onUpdateSettings={(payload) => runMutation(() => api.updateSettings(payload))}
-          onImportBackup={(json) => runMutation(() => api.importBackup(json))}
+          onUpdateSettings={(payload) =>
+            runMutation(() => api.updateSettings(payload), 'Settings saved')
+          }
+          onImportBackup={(json) =>
+            runMutation(() => api.importBackup(json), 'Backup imported')
+          }
         />
       )}
 
-      {undoToast && (
+      {floatingToast && (
         <UndoToast
-          label={undoToast.label}
-          token={undoToast.token}
+          toast={floatingToast}
           onUndo={(token) => void handleUndo(token)}
-          onDismiss={dismissUndoToast}
+          onDismiss={dismissFloatingToast}
         />
       )}
     </>

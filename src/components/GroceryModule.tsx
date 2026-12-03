@@ -4,21 +4,35 @@ import {
   ArrowUpRight,
   Check,
   Copy,
+  Edit3,
+  Loader2,
   Plus,
   ShoppingBasket,
   Store,
   Trash2,
 } from 'lucide-react';
-import type { GroceryStore } from '../../shared/types';
+import type { GroceryItem, GroceryStore } from '../../shared/types';
 
 interface GroceryModuleProps {
   stores: GroceryStore[];
   compact?: boolean;
   onOpenFull?: () => void;
-  onAddStore: (payload: { name: string; color?: string }) => Promise<void>;
+  onAddStore: (payload: { name: string; color?: string }) => Promise<boolean | void>;
+  onUpdateStore: (
+    storeId: string,
+    payload: { name?: string; color?: string }
+  ) => Promise<boolean | void>;
   onDeleteStore: (storeId: string) => Promise<void>;
-  onAddItem: (storeId: string, payload: { name: string; quantity?: string }) => Promise<void>;
+  onAddItem: (
+    storeId: string,
+    payload: { name: string; quantity?: string }
+  ) => Promise<boolean | void>;
   onToggleItem: (storeId: string, itemId: string, checked: boolean) => Promise<void>;
+  onUpdateItem: (
+    storeId: string,
+    itemId: string,
+    payload: { name?: string; quantity?: string | null }
+  ) => Promise<boolean | void>;
   onMoveItem: (storeId: string, itemId: string, targetStoreId: string) => Promise<void>;
   onDeleteItem: (storeId: string, itemId: string) => Promise<void>;
   onClearChecked: (storeId: string) => Promise<void>;
@@ -31,9 +45,11 @@ export function GroceryModule({
   compact = false,
   onOpenFull,
   onAddStore,
+  onUpdateStore,
   onDeleteStore,
   onAddItem,
   onToggleItem,
+  onUpdateItem,
   onMoveItem,
   onDeleteItem,
   onClearChecked,
@@ -44,6 +60,13 @@ export function GroceryModule({
   const [addingStore, setAddingStore] = useState(false);
   const [newStoreName, setNewStoreName] = useState('');
   const [newStoreColor, setNewStoreColor] = useState(STORE_COLORS[0]);
+  const [editingStore, setEditingStore] = useState(false);
+  const [editStoreName, setEditStoreName] = useState('');
+  const [editStoreColor, setEditStoreColor] = useState(STORE_COLORS[0]);
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
+  const [editItemName, setEditItemName] = useState('');
+  const [editItemQty, setEditItemQty] = useState('');
+  const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [copied, setCopied] = useState(false);
   const [movingItemId, setMovingItemId] = useState<string | null>(null);
@@ -74,15 +97,17 @@ export function GroceryModule({
 
   const handleAddItem = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeStore || !itemName.trim()) return;
+    if (!activeStore || !itemName.trim() || submitting) return;
     setSubmitting(true);
     try {
-      await onAddItem(activeStore.id, {
+      const ok = await onAddItem(activeStore.id, {
         name: itemName.trim(),
         quantity: itemQty.trim() || undefined,
       });
-      setItemName('');
-      setItemQty('');
+      if (ok !== false) {
+        setItemName('');
+        setItemQty('');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -90,15 +115,74 @@ export function GroceryModule({
 
   const handleAddStore = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newStoreName.trim()) return;
+    if (!newStoreName.trim() || submitting) return;
     setSubmitting(true);
     try {
-      await onAddStore({ name: newStoreName.trim(), color: newStoreColor });
-      setNewStoreName('');
-      setAddingStore(false);
+      const ok = await onAddStore({ name: newStoreName.trim(), color: newStoreColor });
+      if (ok !== false) {
+        setNewStoreName('');
+        setAddingStore(false);
+      }
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const startEditStore = () => {
+    if (!activeStore) return;
+    setEditStoreName(activeStore.name);
+    setEditStoreColor(activeStore.color || STORE_COLORS[0]);
+    setEditingStore(true);
+    setAddingStore(false);
+  };
+
+  const handleSaveStore = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeStore || !editStoreName.trim() || submitting) return;
+    setSubmitting(true);
+    try {
+      const ok = await onUpdateStore(activeStore.id, {
+        name: editStoreName.trim(),
+        color: editStoreColor,
+      });
+      if (ok !== false) {
+        setEditingStore(false);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const withBusyItem = async (itemId: string, fn: () => Promise<unknown>) => {
+    if (busyItemId === itemId) return;
+    setBusyItemId(itemId);
+    try {
+      await fn();
+    } finally {
+      setBusyItemId((prev) => (prev === itemId ? null : prev));
+    }
+  };
+
+  const startEditItem = (item: GroceryItem) => {
+    setMovingItemId(null);
+    setEditingItemId(item.id);
+    setEditItemName(item.name);
+    setEditItemQty(item.quantity ?? '');
+  };
+
+  const handleSaveItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeStore || !editingItemId || !editItemName.trim()) return;
+    const targetId = editingItemId;
+    await withBusyItem(targetId, async () => {
+      const ok = await onUpdateItem(activeStore.id, targetId, {
+        name: editItemName.trim(),
+        quantity: editItemQty.trim() || null,
+      });
+      if (ok !== false) {
+        setEditingItemId(null);
+      }
+    });
   };
 
   const handleCopyList = async () => {
@@ -222,6 +306,8 @@ export function GroceryModule({
                 onClick={() => {
                   setSelectedStoreId(store.id);
                   setMovingItemId(null);
+                  setEditingItemId(null);
+                  setEditingStore(false);
                 }}
               >
                 <span
@@ -239,6 +325,55 @@ export function GroceryModule({
             );
           })}
         </div>
+      )}
+
+      {/* Edit Active Store Inline Panel */}
+      {editingStore && activeStore && (
+        <form className="form-panel" onSubmit={handleSaveStore}>
+          <strong style={{ fontSize: '0.84rem' }}>Edit Store</strong>
+          <div className="quick-add-row" style={{ alignItems: 'center' }}>
+            <input
+              className="input grow"
+              placeholder="Store name"
+              value={editStoreName}
+              onChange={(e) => setEditStoreName(e.target.value)}
+              autoFocus
+              required
+            />
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              {STORE_COLORS.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setEditStoreColor(c)}
+                  aria-label={`Select color ${c}`}
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: 999,
+                    background: c,
+                    border:
+                      editStoreColor === c
+                        ? '2px solid var(--text-primary)'
+                        : '2px solid transparent',
+                    cursor: 'pointer',
+                    padding: 0,
+                  }}
+                />
+              ))}
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setEditingStore(false)}
+            >
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary btn-sm" disabled={submitting}>
+              {submitting ? 'Saving…' : 'Save Store'}
+            </button>
+          </div>
+        </form>
       )}
 
       {/* Active Store Content */}
@@ -268,8 +403,8 @@ export function GroceryModule({
               className="btn btn-primary"
               disabled={submitting || !itemName.trim()}
             >
-              <Plus size={15} />
-              Add
+              {submitting ? <Loader2 size={15} className="spin" /> : <Plus size={15} />}
+              {submitting ? 'Adding…' : 'Add'}
             </button>
           </form>
 
@@ -282,15 +417,79 @@ export function GroceryModule({
             <div className="item-list">
               {(compact ? sortedItems.slice(0, 7) : sortedItems).map((item) => {
                 const isMoving = movingItemId === item.id;
+                const isEditing = editingItemId === item.id;
+                const isBusy = busyItemId === item.id;
+
+                if (isEditing) {
+                  return (
+                    <form key={item.id} className="inline-edit-panel" onSubmit={handleSaveItem}>
+                      <div className="quick-add-row">
+                        <input
+                          className="input grow"
+                          placeholder="Item name"
+                          value={editItemName}
+                          onChange={(e) => setEditItemName(e.target.value)}
+                          autoFocus
+                          required
+                        />
+                        <input
+                          className="input"
+                          style={{ width: 120 }}
+                          placeholder="Qty / note"
+                          value={editItemQty}
+                          onChange={(e) => setEditItemQty(e.target.value)}
+                        />
+                      </div>
+                      <div className="form-actions">
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          disabled={isBusy}
+                          onClick={() => setEditingItemId(null)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="btn btn-primary btn-sm"
+                          disabled={isBusy || !editItemName.trim()}
+                        >
+                          {isBusy ? (
+                            <>
+                              <Loader2 size={13} className="spin" /> Saving…
+                            </>
+                          ) : (
+                            'Save'
+                          )}
+                        </button>
+                      </div>
+                    </form>
+                  );
+                }
+
                 return (
-                  <div key={item.id} className={`item-row ${item.checked ? 'completed' : ''}`}>
+                  <div
+                    key={item.id}
+                    className={`item-row ${item.checked ? 'completed' : ''} ${
+                      isBusy ? 'is-busy' : ''
+                    }`}
+                  >
                     <button
                       type="button"
                       className={`check-btn ${item.checked ? 'checked' : ''}`}
-                      onClick={() => void onToggleItem(activeStore.id, item.id, !item.checked)}
+                      disabled={isBusy}
+                      onClick={() =>
+                        void withBusyItem(item.id, () =>
+                          onToggleItem(activeStore.id, item.id, !item.checked)
+                        )
+                      }
                       aria-label={item.checked ? 'Uncheck item' : 'Check item'}
                     >
-                      <Check size={13} strokeWidth={3} />
+                      {isBusy ? (
+                        <Loader2 size={12} className="spin" style={{ color: 'var(--accent-aqua)' }} />
+                      ) : (
+                        <Check size={13} strokeWidth={3} />
+                      )}
                     </button>
 
                     <div className="item-main">
@@ -298,6 +497,20 @@ export function GroceryModule({
                     </div>
 
                     {item.quantity && <span className="badge badge-neutral">{item.quantity}</span>}
+
+                    {!compact && (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: 5, borderRadius: 8 }}
+                        disabled={isBusy}
+                        onClick={() => startEditItem(item)}
+                        title="Edit item"
+                        aria-label={`Edit ${item.name}`}
+                      >
+                        <Edit3 size={13} />
+                      </button>
+                    )}
 
                     {otherStores.length > 0 &&
                       (isMoving ? (
@@ -311,7 +524,9 @@ export function GroceryModule({
                             const targetId = e.target.value;
                             if (!targetId) return;
                             setMovingItemId(null);
-                            void onMoveItem(activeStore.id, item.id, targetId);
+                            void withBusyItem(item.id, () =>
+                              onMoveItem(activeStore.id, item.id, targetId)
+                            );
                           }}
                           aria-label={`Move ${item.name} to store`}
                         >
@@ -329,6 +544,7 @@ export function GroceryModule({
                           type="button"
                           className="btn-ghost"
                           style={{ padding: 5, borderRadius: 8 }}
+                          disabled={isBusy}
                           onClick={() => setMovingItemId(item.id)}
                           title="Move to another store"
                           aria-label={`Move ${item.name} to another store`}
@@ -340,7 +556,10 @@ export function GroceryModule({
                     <button
                       type="button"
                       className="btn-danger-ghost"
-                      onClick={() => void onDeleteItem(activeStore.id, item.id)}
+                      disabled={isBusy}
+                      onClick={() =>
+                        void withBusyItem(item.id, () => onDeleteItem(activeStore.id, item.id))
+                      }
                       title="Remove item"
                     >
                       <Trash2 size={14} />
@@ -374,16 +593,28 @@ export function GroceryModule({
               <span />
             )}
 
-            {!compact && stores.length > 1 && (
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                style={{ color: 'var(--negative)' }}
-                onClick={() => void onDeleteStore(activeStore.id)}
-              >
-                <Trash2 size={13} />
-                Delete {activeStore.name}
-              </button>
+            {!compact && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={startEditStore}
+                >
+                  <Edit3 size={13} />
+                  Rename {activeStore.name}
+                </button>
+                {stores.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ color: 'var(--negative)' }}
+                    onClick={() => void onDeleteStore(activeStore.id)}
+                  >
+                    <Trash2 size={13} />
+                    Delete {activeStore.name}
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </>

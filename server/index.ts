@@ -67,6 +67,14 @@ app.use(cors());
 app.use(express.json());
 
 // Capture the browser's IANA timezone header and prevent stale CDN/browser caching on dynamic /api/* routes
+function getActiveRequestTimeZone(): string {
+  return (
+    requestTimeZoneStorage.getStore() ||
+    Intl.DateTimeFormat().resolvedOptions().timeZone ||
+    'UTC'
+  );
+}
+
 app.use('/api', (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader('Pragma', 'no-cache');
@@ -442,7 +450,7 @@ app.post('/api/stocks/refresh', async (_req, res) => {
 
 // ---------- SUBSCRIPTIONS & UTILITIES ----------
 function getCurrentMonthKey(): string {
-  const d = new Date();
+  const d = getNowInTimeZone(getActiveRequestTimeZone());
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
@@ -685,7 +693,7 @@ function addMonthsClamped(base: Date, months: number): Date {
 }
 
 function advanceRecurringDate(dueDate: string | undefined, recurrence: TodoRecurrence): string {
-  const now = new Date();
+  const now = getNowInTimeZone(getActiveRequestTimeZone());
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const existing = parseYyyyMmDd(dueDate);
   // Anchor from existing due date if >= today, otherwise from today so overdue recurring tasks jump forward cleanly
@@ -803,7 +811,7 @@ app.post('/api/todos/:id/snooze', async (req, res) => {
   const days = Number(req.body?.days);
   const shiftDays = Number.isFinite(days) && days >= 1 && days <= 90 ? Math.round(days) : 1;
 
-  const now = new Date();
+  const now = getNowInTimeZone(getActiveRequestTimeZone());
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const existing = parseYyyyMmDd(todo.dueDate);
   const base = existing && existing > today ? existing : today;
@@ -1333,6 +1341,37 @@ app.post('/api/calendar/events', async (req, res) => {
   db.manualEvents.push(ev);
   writeDatabase(db);
   res.status(201).json(await buildSnapshot(false));
+});
+
+app.patch('/api/calendar/events/:id', async (req, res) => {
+  const db = readDatabase();
+  const ev = db.manualEvents.find((e) => e.id === req.params.id);
+  if (!ev) {
+    res.status(404).json({ error: 'Event not found.' });
+    return;
+  }
+  const { title, date, startTime, endTime, location, notes } = req.body ?? {};
+  if (typeof title === 'string' && title.trim()) ev.title = title.trim();
+  if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())) {
+    ev.date = date.trim();
+  }
+  if (startTime === null || startTime === '') {
+    ev.startTime = undefined;
+  } else if (typeof startTime === 'string' && /^\d{2}:\d{2}$/.test(startTime)) {
+    ev.startTime = startTime;
+  }
+  if (endTime === null || endTime === '') {
+    ev.endTime = undefined;
+  } else if (typeof endTime === 'string' && /^\d{2}:\d{2}$/.test(endTime)) {
+    ev.endTime = endTime;
+  }
+  if (location === null) ev.location = undefined;
+  else if (typeof location === 'string') ev.location = location.trim() || undefined;
+  if (notes === null) ev.notes = undefined;
+  else if (typeof notes === 'string') ev.notes = notes.trim() || undefined;
+
+  writeDatabase(db);
+  res.json(await buildSnapshot(false));
 });
 
 app.delete('/api/calendar/events/:id', async (req, res) => {

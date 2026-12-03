@@ -1155,6 +1155,8 @@ textarea {
   font-size: 0.81rem;
   line-height: 1.45;
   color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .feed-card-footer {
@@ -1350,6 +1352,8 @@ textarea {
   border: 1px solid var(--border-inner);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
   transition: all 0.16s ease;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 [data-theme='dark'] .item-row {
@@ -1395,15 +1399,19 @@ textarea {
 .item-main {
   flex: 1;
   min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .item-title {
   font-size: 0.88rem;
   font-weight: 500;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -2171,6 +2179,33 @@ textarea {
 
 .agenda-event-row {
   gap: 12px;
+}
+
+.agenda-subtext {
+  display: block;
+  font-size: 0.75rem;
+  line-height: 1.42;
+  color: var(--text-muted);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.agenda-location-part {
+  margin-right: 8px;
+}
+
+.agenda-inline-url {
+  color: var(--accent-aqua);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.agenda-inline-url:hover {
+  color: var(--accent);
 }
 
 .agenda-color-bar {
@@ -3065,10 +3100,23 @@ textarea {
   .agenda-event-row {
     flex-wrap: wrap;
     row-gap: 6px;
+    column-gap: 8px;
+  }
+
+  .agenda-event-row .item-main {
+    flex: 1 1 100%;
+    order: 2;
+  }
+
+  .agenda-event-row > .badge,
+  .agenda-event-row > button,
+  .agenda-event-row > div:not(.agenda-time):not(.item-main) {
+    order: 3;
   }
 
   .agenda-time {
     min-width: auto;
+    flex: 1;
   }
 
   /* Compact Tables on Small Screens */
@@ -3334,9 +3382,40 @@ textarea {
   font-size: 0.84rem;
   font-weight: 600;
   color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.35;
+}
+
+.undo-toast.toast-error {
+  border-left: 4px solid var(--negative);
+}
+
+.undo-toast.toast-success {
+  border-left: 4px solid var(--positive);
+}
+
+.inline-edit-panel {
+  width: 100%;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-card-strong);
+  border: 1.5px solid var(--border-strong);
+  box-shadow: var(--specular-top);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.inline-edit-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.item-row.is-busy {
+  opacity: 0.72;
+  pointer-events: none;
 }
 
 .undo-progress-track {

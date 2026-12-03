@@ -6,9 +6,11 @@ import {
   CheckSquare,
   Clock,
   CreditCard,
+  Edit3,
   EyeOff,
   Info,
   Link2,
+  Loader2,
   MapPin,
   Plus,
   RefreshCw,
@@ -37,7 +39,7 @@ interface AgendaModuleProps {
   subscriptions: SubscriptionItem[];
   upkeepItems: UpkeepItem[];
   onNavigateModule: (target: ModuleTarget) => void;
-  onAddFeed: (payload: { name: string; url: string; color?: string }) => Promise<void>;
+  onAddFeed: (payload: { name: string; url: string; color?: string }) => Promise<boolean | void>;
   onToggleFeed: (id: string, enabled: boolean) => Promise<void>;
   onDeleteFeed: (id: string) => Promise<void>;
   onRefreshFeeds: () => Promise<void>;
@@ -48,7 +50,8 @@ interface AgendaModuleProps {
     endTime?: string;
     location?: string;
     notes?: string;
-  }) => Promise<void>;
+  }) => Promise<boolean | void>;
+  onUpdateEvent: (id: string, payload: Record<string, unknown>) => Promise<boolean | void>;
   onDeleteEvent: (id: string) => Promise<void>;
   onHideSyncedEvent: (payload: {
     id: string;
@@ -117,6 +120,40 @@ function getBillDatesInRange(billingDay: number, start: Date, end: Date): string
   return results;
 }
 
+function formatCompactUrlLabel(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.replace(/^www\./i, '');
+    const path = u.pathname === '/' ? '' : u.pathname;
+    const compact = `${host}${path}`;
+    return compact.length > 34 ? `${compact.slice(0, 31)}…` : compact;
+  } catch {
+    return rawUrl.length > 34 ? `${rawUrl.slice(0, 31)}…` : rawUrl;
+  }
+}
+
+function renderTextWithCompactUrls(text: string) {
+  const urlRegex = /(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/gi;
+  const parts = text.split(urlRegex);
+  return parts.map((part, idx) => {
+    if (idx % 2 === 1) {
+      return (
+        <a
+          key={idx}
+          href={part}
+          target="_blank"
+          rel="noreferrer"
+          className="agenda-inline-url"
+          title={part}
+        >
+          {formatCompactUrlLabel(part)}
+        </a>
+      );
+    }
+    return part;
+  });
+}
+
 function formatBillCostShort(sub: SubscriptionItem): string {
   if (sub.kind === 'utility' && sub.costMode === 'range') {
     return `est. ${formatCurrency(sub.minAmount ?? 0, 0)}–${formatCurrency(
@@ -135,6 +172,8 @@ interface UnifiedAgendaRow {
   sortTime: string;
   title: string;
   timeLabel: string;
+  rawStartTime?: string;
+  rawEndTime?: string;
   subText?: string;
   location?: string;
   sourceLabel: string;
@@ -183,6 +222,7 @@ export function AgendaModule({
   onDeleteFeed,
   onRefreshFeeds,
   onAddEvent,
+  onUpdateEvent,
   onDeleteEvent,
   onHideSyncedEvent,
   onRestoreHiddenEvent,
@@ -193,6 +233,15 @@ export function AgendaModule({
   const [showFeedsPanel, setShowFeedsPanel] = useState(false);
   const [showHiddenPanel, setShowHiddenPanel] = useState(false);
   const [confirmSeriesRowId, setConfirmSeriesRowId] = useState<string | null>(null);
+  const [busyRowId, setBusyRowId] = useState<string | null>(null);
+  const [editingEventId, setEditingEventId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDate, setEditDate] = useState('');
+  const [editStart, setEditStart] = useState('');
+  const [editEnd, setEditEnd] = useState('');
+  const [editLocation, setEditLocation] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
   const [showIcsHelp, setShowIcsHelp] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -249,6 +298,8 @@ export function AgendaModule({
         : ev.endTime
           ? `${formatTime12h(ev.startTime)} – ${formatTime12h(ev.endTime)}`
           : formatTime12h(ev.startTime),
+      rawStartTime: ev.startTime,
+      rawEndTime: ev.endTime,
       location: ev.location,
       subText: ev.notes,
       sourceLabel: ev.sourceName,
@@ -339,10 +390,10 @@ export function AgendaModule({
 
   const handleAddEvent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!evTitle.trim() || !evDate) return;
+    if (!evTitle.trim() || !evDate || submitting) return;
     setSubmitting(true);
     try {
-      await onAddEvent({
+      const ok = await onAddEvent({
         title: evTitle.trim(),
         date: evDate,
         startTime: evStart || undefined,
@@ -350,29 +401,74 @@ export function AgendaModule({
         location: evLocation.trim() || undefined,
         notes: evNotes.trim() || undefined,
       });
-      setEvTitle('');
-      setEvStart('');
-      setEvEnd('');
-      setEvLocation('');
-      setEvNotes('');
-      setShowEventForm(false);
+      if (ok !== false) {
+        setEvTitle('');
+        setEvStart('');
+        setEvEnd('');
+        setEvLocation('');
+        setEvNotes('');
+        setShowEventForm(false);
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
+  const withBusyRow = async (id: string, fn: () => Promise<unknown>) => {
+    if (busyRowId === id) return;
+    setBusyRowId(id);
+    try {
+      await fn();
+    } finally {
+      setBusyRowId((prev) => (prev === id ? null : prev));
+    }
+  };
+
+  const startEditEvent = (row: UnifiedAgendaRow) => {
+    setEditingEventId(row.id);
+    setEditTitle(row.title);
+    setEditDate(row.date);
+    setEditStart(row.rawStartTime ?? '');
+    setEditEnd(row.rawEndTime ?? '');
+    setEditLocation(row.location ?? '');
+    setEditNotes(row.subText ?? '');
+  };
+
+  const handleSaveEditEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingEventId || !editTitle.trim() || !editDate || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      const ok = await onUpdateEvent(editingEventId, {
+        title: editTitle.trim(),
+        date: editDate,
+        startTime: editStart || null,
+        endTime: editEnd || null,
+        location: editLocation.trim(),
+        notes: editNotes.trim(),
+      });
+      if (ok !== false) {
+        setEditingEventId(null);
+      }
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
   const handleAddFeed = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!feedName.trim() || !feedUrl.trim()) return;
+    if (!feedName.trim() || !feedUrl.trim() || submitting) return;
     setSubmitting(true);
     try {
-      await onAddFeed({
+      const ok = await onAddFeed({
         name: feedName.trim(),
         url: feedUrl.trim(),
         color: feedColor,
       });
-      setFeedName('');
-      setFeedUrl('');
+      if (ok !== false) {
+        setFeedName('');
+        setFeedUrl('');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -800,8 +896,106 @@ export function AgendaModule({
                             ? 'badge-eco'
                             : 'badge-neutral';
 
+                    const isBusy = busyRowId === row.id;
+                    const isEditing = editingEventId === row.id && row.isManualEvent;
+
+                    if (isEditing) {
+                      return (
+                        <form
+                          key={row.id}
+                          className="inline-edit-panel"
+                          onSubmit={handleSaveEditEvent}
+                        >
+                          <div className="inline-edit-grid">
+                            <div className="field" style={{ gridColumn: '1 / -1' }}>
+                              <label>Event Title *</label>
+                              <input
+                                className="input"
+                                value={editTitle}
+                                onChange={(e) => setEditTitle(e.target.value)}
+                                autoFocus
+                                required
+                              />
+                            </div>
+                            <div className="field">
+                              <label>Date *</label>
+                              <input
+                                className="input"
+                                type="date"
+                                value={editDate}
+                                onChange={(e) => setEditDate(e.target.value)}
+                                required
+                              />
+                            </div>
+                            <div className="field">
+                              <label>Start Time</label>
+                              <input
+                                className="input"
+                                type="time"
+                                value={editStart}
+                                onChange={(e) => setEditStart(e.target.value)}
+                              />
+                            </div>
+                            <div className="field">
+                              <label>End Time</label>
+                              <input
+                                className="input"
+                                type="time"
+                                value={editEnd}
+                                onChange={(e) => setEditEnd(e.target.value)}
+                              />
+                            </div>
+                            <div className="field">
+                              <label>Location</label>
+                              <input
+                                className="input"
+                                placeholder="Optional"
+                                value={editLocation}
+                                onChange={(e) => setEditLocation(e.target.value)}
+                              />
+                            </div>
+                            <div className="field" style={{ gridColumn: '1 / -1' }}>
+                              <label>Notes</label>
+                              <input
+                                className="input"
+                                placeholder="Optional"
+                                value={editNotes}
+                                onChange={(e) => setEditNotes(e.target.value)}
+                              />
+                            </div>
+                          </div>
+                          <div className="form-actions">
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              disabled={savingEdit}
+                              onClick={() => setEditingEventId(null)}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="submit"
+                              className="btn btn-primary btn-sm"
+                              disabled={savingEdit || !editTitle.trim() || !editDate}
+                            >
+                              {savingEdit ? (
+                                <>
+                                  <Loader2 size={13} className="spin" /> Saving…
+                                </>
+                              ) : (
+                                'Save Event'
+                              )}
+                            </button>
+                          </div>
+                        </form>
+                      );
+                    }
+
                     return (
-                      <div key={row.id} className="item-row agenda-event-row">
+                      <div
+                        key={row.id}
+                        className={`item-row agenda-event-row ${isBusy ? 'is-busy' : ''}`}
+                      >
                         <span
                           className="agenda-color-bar"
                           style={{ background: row.color }}
@@ -814,28 +1008,31 @@ export function AgendaModule({
                         <div className="item-main">
                           <span
                             className="item-title"
-                            style={{ fontWeight: 650, display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                            style={{ fontWeight: 650 }}
                           >
                             {row.isHighPriority && (
-                              <Star size={12} fill="#f59e0b" color="#f59e0b" />
+                              <Star
+                                size={12}
+                                fill="#f59e0b"
+                                color="#f59e0b"
+                                style={{ marginRight: 5, verticalAlign: '-1px' }}
+                              />
                             )}
                             {row.title}
                           </span>
                           {(row.location || row.subText) && (
-                            <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                            <span className="agenda-subtext">
                               {row.location && (
-                                <span
-                                  style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 3,
-                                    marginRight: 8,
-                                  }}
-                                >
-                                  <MapPin size={11} /> {row.location}
+                                <span className="agenda-location-part">
+                                  <MapPin size={11} style={{ flexShrink: 0, verticalAlign: '-1px' }} />{' '}
+                                  {renderTextWithCompactUrls(row.location)}
                                 </span>
                               )}
-                              {row.subText}
+                              {row.subText && (
+                                <span className="agenda-notes-part">
+                                  {renderTextWithCompactUrls(row.subText)}
+                                </span>
+                              )}
                             </span>
                           )}
                         </div>
@@ -854,14 +1051,27 @@ export function AgendaModule({
                           </button>
                         )}
                         {row.isManualEvent && (
-                          <button
-                            type="button"
-                            className="btn-danger-ghost"
-                            onClick={() => void onDeleteEvent(row.id)}
-                            title="Delete event"
-                          >
-                            <Trash2 size={14} />
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ padding: 5, borderRadius: 8 }}
+                              disabled={isBusy}
+                              onClick={() => startEditEvent(row)}
+                              title="Edit event"
+                            >
+                              <Edit3 size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-danger-ghost"
+                              disabled={isBusy}
+                              onClick={() => void withBusyRow(row.id, () => onDeleteEvent(row.id))}
+                              title="Delete event"
+                            >
+                              {isBusy ? <Loader2 size={14} className="spin" /> : <Trash2 size={14} />}
+                            </button>
+                          </>
                         )}
                         {row.kind === 'event' && !row.isManualEvent && (
                           confirmSeriesRowId === row.id && row.isRecurring && row.seriesKey ? (
@@ -877,15 +1087,18 @@ export function AgendaModule({
                                 type="button"
                                 className="btn btn-sm"
                                 style={{ padding: '3px 8px', fontSize: '0.7rem' }}
+                                disabled={isBusy}
                                 onClick={() => {
                                   setConfirmSeriesRowId(null);
-                                  void onHideSyncedEvent({
-                                    id: row.id,
-                                    scope: 'occurrence',
-                                    title: row.title,
-                                    date: row.date,
-                                    sourceName: row.sourceLabel,
-                                  });
+                                  void withBusyRow(row.id, () =>
+                                    onHideSyncedEvent({
+                                      id: row.id,
+                                      scope: 'occurrence',
+                                      title: row.title,
+                                      date: row.date,
+                                      sourceName: row.sourceLabel,
+                                    })
+                                  );
                                 }}
                                 title="Hide only this date locally"
                               >
@@ -895,14 +1108,17 @@ export function AgendaModule({
                                 type="button"
                                 className="btn btn-sm"
                                 style={{ padding: '3px 8px', fontSize: '0.7rem' }}
+                                disabled={isBusy}
                                 onClick={() => {
                                   setConfirmSeriesRowId(null);
-                                  void onHideSyncedEvent({
-                                    id: row.seriesKey!,
-                                    scope: 'series',
-                                    title: row.title,
-                                    sourceName: row.sourceLabel,
-                                  });
+                                  void withBusyRow(row.id, () =>
+                                    onHideSyncedEvent({
+                                      id: row.seriesKey!,
+                                      scope: 'series',
+                                      title: row.title,
+                                      sourceName: row.sourceLabel,
+                                    })
+                                  );
                                 }}
                                 title="Hide all future occurrences of this recurring event locally"
                               >
@@ -922,23 +1138,26 @@ export function AgendaModule({
                               type="button"
                               className="btn-ghost"
                               style={{ padding: 5, borderRadius: 8, color: 'var(--text-muted)' }}
+                              disabled={isBusy}
                               onClick={() => {
                                 if (row.isRecurring && row.seriesKey) {
                                   setConfirmSeriesRowId(row.id);
                                 } else {
-                                  void onHideSyncedEvent({
-                                    id: row.id,
-                                    scope: 'occurrence',
-                                    title: row.title,
-                                    date: row.date,
-                                    sourceName: row.sourceLabel,
-                                  });
+                                  void withBusyRow(row.id, () =>
+                                    onHideSyncedEvent({
+                                      id: row.id,
+                                      scope: 'occurrence',
+                                      title: row.title,
+                                      date: row.date,
+                                      sourceName: row.sourceLabel,
+                                    })
+                                  );
                                 }
                               }}
                               title="Remove from My Life agenda (does not modify your synced calendar)"
                               aria-label={`Remove ${row.title} from My Life agenda`}
                             >
-                              <EyeOff size={14} />
+                              {isBusy ? <Loader2 size={14} className="spin" /> : <EyeOff size={14} />}
                             </button>
                           )
                         )}

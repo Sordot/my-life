@@ -5,8 +5,10 @@ import {
   Bookmark,
   CheckCircle2,
   Clock,
+  Edit3,
   Film,
   Link2,
+  Loader2,
   Pin,
   PlaySquare,
   Plus,
@@ -26,8 +28,12 @@ interface ShelfModuleProps {
     pinned?: boolean;
     tags?: string[];
     notes?: string;
-  }) => Promise<void>;
-  onUpdate: (id: string, payload: Record<string, unknown>) => Promise<void>;
+  }) => Promise<boolean | void>;
+  onUpdate: (
+    id: string,
+    payload: Record<string, unknown>,
+    toastMsg?: string
+  ) => Promise<boolean | void>;
   onDelete: (id: string) => Promise<void>;
 }
 
@@ -71,6 +77,15 @@ export function ShelfModule({ items, onAdd, onUpdate, onDelete }: ShelfModulePro
   const [filterKind, setFilterKind] = useState<'all' | ShelfKind>('all');
   const [filterStatus, setFilterStatus] = useState<'all' | ShelfStatus>('all');
   const [submitting, setSubmitting] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editUrl, setEditUrl] = useState('');
+  const [editKind, setEditKind] = useState<ShelfKind>('article');
+  const [editStatus, setEditStatus] = useState<ShelfStatus>('saved');
+  const [editPinned, setEditPinned] = useState(false);
+  const [editNotes, setEditNotes] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
 
   const pinnedLinks = items.filter((i) => i.pinned);
   const queueItems = items.filter((i) => {
@@ -87,24 +102,75 @@ export function ShelfModule({ items, onAdd, onUpdate, onDelete }: ShelfModulePro
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return;
+    if (!title.trim() || submitting) return;
     setSubmitting(true);
     try {
       const normalizedUrl =
         url.trim() && !/^https?:\/\//i.test(url.trim()) ? `https://${url.trim()}` : url.trim();
-      await onAdd({
+      const ok = await onAdd({
         title: title.trim(),
         url: normalizedUrl || undefined,
         kind,
         pinned: pinned || kind === 'link',
         notes: notes.trim() || undefined,
       });
-      setTitle('');
-      setUrl('');
-      setPinned(false);
-      setNotes('');
+      if (ok !== false) {
+        setTitle('');
+        setUrl('');
+        setPinned(false);
+        setNotes('');
+      }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const withBusy = async (id: string, fn: () => Promise<unknown>) => {
+    if (busyId === id) return;
+    setBusyId(id);
+    try {
+      await fn();
+    } finally {
+      setBusyId((prev) => (prev === id ? null : prev));
+    }
+  };
+
+  const startEdit = (item: ShelfItem) => {
+    setEditingId(item.id);
+    setEditTitle(item.title);
+    setEditUrl(item.url ?? '');
+    setEditKind(item.kind);
+    setEditStatus(item.status);
+    setEditPinned(Boolean(item.pinned));
+    setEditNotes(item.notes ?? '');
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingId || !editTitle.trim() || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      const normalizedUrl =
+        editUrl.trim() && !/^https?:\/\//i.test(editUrl.trim())
+          ? `https://${editUrl.trim()}`
+          : editUrl.trim();
+      const ok = await onUpdate(
+        editingId,
+        {
+          title: editTitle.trim(),
+          url: normalizedUrl,
+          kind: editKind,
+          status: editStatus,
+          pinned: editPinned,
+          notes: editNotes.trim(),
+        },
+        'Shelf item updated'
+      );
+      if (ok !== false) {
+        setEditingId(null);
+      }
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -240,7 +306,8 @@ export function ShelfModule({ items, onAdd, onUpdate, onDelete }: ShelfModulePro
               <Pin size={14} />
             </button>
             <button type="submit" className="btn btn-primary" disabled={submitting || !title.trim()}>
-              <Plus size={15} /> Add
+              {submitting ? <Loader2 size={15} className="spin" /> : <Plus size={15} />}
+              {submitting ? 'Adding…' : 'Add'}
             </button>
           </div>
           <input
@@ -325,6 +392,8 @@ export function ShelfModule({ items, onAdd, onUpdate, onDelete }: ShelfModulePro
           <div className="item-list">
             {queueItems.map((item) => {
               const Icon = KIND_META[item.kind].icon;
+              const isBusy = busyId === item.id;
+              const isEditing = editingId === item.id;
               const statusTone =
                 item.status === 'done'
                   ? 'badge-positive'
@@ -332,10 +401,116 @@ export function ShelfModule({ items, onAdd, onUpdate, onDelete }: ShelfModulePro
                     ? 'badge-attention'
                     : 'badge-aqua';
 
+              if (isEditing) {
+                return (
+                  <form key={item.id} className="inline-edit-panel" onSubmit={handleSaveEdit}>
+                    <div className="inline-edit-grid">
+                      <div className="field" style={{ gridColumn: '1 / -1' }}>
+                        <label>Title *</label>
+                        <input
+                          className="input"
+                          value={editTitle}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                          autoFocus
+                          required
+                        />
+                      </div>
+                      <div className="field" style={{ gridColumn: '1 / -1' }}>
+                        <label>URL (optional)</label>
+                        <input
+                          className="input"
+                          placeholder="https://…"
+                          value={editUrl}
+                          onChange={(e) => setEditUrl(e.target.value)}
+                        />
+                      </div>
+                      <div className="field">
+                        <label>Type</label>
+                        <select
+                          className="select"
+                          value={editKind}
+                          onChange={(e) => setEditKind(e.target.value as ShelfKind)}
+                        >
+                          {(Object.keys(KIND_META) as ShelfKind[]).map((k) => (
+                            <option key={k} value={k}>
+                              {KIND_META[k].label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label>Status</label>
+                        <select
+                          className="select"
+                          value={editStatus}
+                          onChange={(e) => setEditStatus(e.target.value as ShelfStatus)}
+                        >
+                          <option value="saved">Saved</option>
+                          <option value="in_progress">In Progress</option>
+                          <option value="done">Done</option>
+                        </select>
+                      </div>
+                      <div className="field" style={{ gridColumn: '1 / -1' }}>
+                        <label>Notes</label>
+                        <input
+                          className="input"
+                          placeholder="Optional note"
+                          value={editNotes}
+                          onChange={(e) => setEditNotes(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <label className="passcode-remember" style={{ width: 'auto' }}>
+                        <input
+                          type="checkbox"
+                          checked={editPinned}
+                          onChange={(e) => setEditPinned(e.target.checked)}
+                        />
+                        <span>Pin to Quick Links Launchpad</span>
+                      </label>
+                      <div className="form-actions" style={{ marginTop: 0 }}>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          disabled={savingEdit}
+                          onClick={() => setEditingId(null)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="btn btn-primary btn-sm"
+                          disabled={savingEdit || !editTitle.trim()}
+                        >
+                          {savingEdit ? (
+                            <>
+                              <Loader2 size={13} className="spin" /> Saving…
+                            </>
+                          ) : (
+                            'Save'
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                );
+              }
+
               return (
                 <div
                   key={item.id}
-                  className={`item-row shelf-item-row ${item.status === 'done' ? 'completed' : ''}`}
+                  className={`item-row shelf-item-row ${item.status === 'done' ? 'completed' : ''} ${
+                    isBusy ? 'is-busy' : ''
+                  }`}
                 >
                   <div className="shelf-row-main">
                     <span className="badge badge-neutral" style={{ fontSize: '0.7rem' }}>
@@ -383,12 +558,17 @@ export function ShelfModule({ items, onAdd, onUpdate, onDelete }: ShelfModulePro
                       type="button"
                       className={`badge ${statusTone}`}
                       style={{ border: 'none', cursor: 'pointer' }}
+                      disabled={isBusy}
                       onClick={() =>
-                        void onUpdate(item.id, { status: NEXT_STATUS[item.status] })
+                        void withBusy(item.id, () =>
+                          onUpdate(item.id, { status: NEXT_STATUS[item.status] })
+                        )
                       }
                       title="Click to cycle status (Saved → In Progress → Done)"
                     >
-                      {item.status === 'done' ? (
+                      {isBusy ? (
+                        <Loader2 size={11} className="spin" />
+                      ) : item.status === 'done' ? (
                         <CheckCircle2 size={11} />
                       ) : item.status === 'in_progress' ? (
                         <Clock size={11} />
@@ -399,11 +579,25 @@ export function ShelfModule({ items, onAdd, onUpdate, onDelete }: ShelfModulePro
                     <button
                       type="button"
                       className="btn-ghost"
+                      style={{ padding: 5, borderRadius: 8 }}
+                      disabled={isBusy}
+                      onClick={() => startEdit(item)}
+                      title="Edit item"
+                    >
+                      <Edit3 size={13} />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn-ghost"
                       style={{
                         padding: 5,
                         color: item.pinned ? 'var(--accent)' : 'var(--text-muted)',
                       }}
-                      onClick={() => void onUpdate(item.id, { pinned: !item.pinned })}
+                      disabled={isBusy}
+                      onClick={() =>
+                        void withBusy(item.id, () => onUpdate(item.id, { pinned: !item.pinned }))
+                      }
                       title={item.pinned ? 'Unpin from Launchpad' : 'Pin to Quick Links Launchpad'}
                     >
                       <Pin size={13} />
@@ -412,7 +606,8 @@ export function ShelfModule({ items, onAdd, onUpdate, onDelete }: ShelfModulePro
                     <button
                       type="button"
                       className="btn-danger-ghost"
-                      onClick={() => void onDelete(item.id)}
+                      disabled={isBusy}
+                      onClick={() => void withBusy(item.id, () => onDelete(item.id))}
                       title="Delete item"
                     >
                       <Trash2 size={14} />

@@ -5,6 +5,8 @@ import {
   Check,
   CheckSquare,
   Clock,
+  Edit3,
+  Loader2,
   Plus,
   Repeat,
   Star,
@@ -22,8 +24,12 @@ interface TodoModuleProps {
     dueDate?: string;
     priority?: TodoPriority;
     recurrence?: TodoRecurrence;
-  }) => Promise<void>;
-  onUpdate: (id: string, payload: Record<string, unknown>) => Promise<void>;
+  }) => Promise<boolean | void>;
+  onUpdate: (
+    id: string,
+    payload: Record<string, unknown>,
+    toastMsg?: string
+  ) => Promise<boolean | void>;
   onSnooze: (id: string, days: number) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onClearCompleted: () => Promise<void>;
@@ -53,7 +59,14 @@ export function TodoModule({
   const [recurrence, setRecurrence] = useState<TodoRecurrence>('none');
   const [filter, setFilter] = useState<'active' | 'all' | 'completed'>('all');
   const [submitting, setSubmitting] = useState(false);
-  const [recurNotice, setRecurNotice] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDueDate, setEditDueDate] = useState('');
+  const [editPriority, setEditPriority] = useState<TodoPriority>('normal');
+  const [editRecurrence, setEditRecurrence] = useState<TodoRecurrence>('none');
+  const [editNotes, setEditNotes] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
 
   const activeTodos = todos.filter((t) => !t.completed);
   const completedTodos = todos.filter((t) => t.completed);
@@ -82,32 +95,79 @@ export function TodoModule({
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return;
+    if (!title.trim() || submitting) return;
     setSubmitting(true);
     try {
-      await onAdd({
+      const ok = await onAdd({
         title: title.trim(),
         dueDate: dueDate || undefined,
         priority,
         recurrence,
       });
-      setTitle('');
-      setDueDate('');
-      setPriority('normal');
-      setRecurrence('none');
+      if (ok !== false) {
+        setTitle('');
+        setDueDate('');
+        setPriority('normal');
+        setRecurrence('none');
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
+  const withBusy = async (id: string, fn: () => Promise<unknown>) => {
+    if (busyId === id) return;
+    setBusyId(id);
+    try {
+      await fn();
+    } finally {
+      setBusyId((prev) => (prev === id ? null : prev));
+    }
+  };
+
   const handleToggleComplete = async (todo: TodoItem) => {
     const isRecurring = todo.recurrence && todo.recurrence !== 'none';
-    await onUpdate(todo.id, { completed: !todo.completed });
-    if (!todo.completed && isRecurring) {
-      setRecurNotice(
-        `Completed "${todo.title}" — scheduled next ${RECURRENCE_LABELS[todo.recurrence!].toLowerCase()} occurrence.`
+    const toastMsg =
+      !todo.completed && isRecurring
+        ? `Scheduled next ${RECURRENCE_LABELS[todo.recurrence!].toLowerCase()} occurrence`
+        : undefined;
+    await withBusy(todo.id, () => onUpdate(todo.id, { completed: !todo.completed }, toastMsg));
+  };
+
+  const startEdit = (todo: TodoItem) => {
+    setEditingId(todo.id);
+    setEditTitle(todo.title);
+    setEditDueDate(todo.dueDate ?? '');
+    setEditPriority(todo.priority ?? 'normal');
+    setEditRecurrence(todo.recurrence ?? 'none');
+    setEditNotes(todo.notes ?? '');
+  };
+
+  const cancelEdit = () => {
+    setEditingId(null);
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingId || !editTitle.trim() || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      const ok = await onUpdate(
+        editingId,
+        {
+          title: editTitle.trim(),
+          dueDate: editDueDate || null,
+          priority: editPriority,
+          recurrence: editRecurrence,
+          notes: editNotes.trim(),
+        },
+        'Task updated'
       );
-      window.setTimeout(() => setRecurNotice(null), 4000);
+      if (ok !== false) {
+        setEditingId(null);
+      }
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -185,17 +245,10 @@ export function TodoModule({
           <Star size={15} fill={priority === 'high' ? 'currentColor' : 'none'} />
         </button>
         <button type="submit" className="btn btn-primary" disabled={submitting || !title.trim()}>
-          <Plus size={15} />
-          Add
+          {submitting ? <Loader2 size={15} className="spin" /> : <Plus size={15} />}
+          {submitting ? 'Adding…' : 'Add'}
         </button>
       </form>
-
-      {recurNotice && (
-        <div className="recur-toast" role="status">
-          <Repeat size={14} style={{ color: 'var(--accent)' }} />
-          <span>{recurNotice}</span>
-        </div>
-      )}
 
       {/* Filters (full view) */}
       {!compact && (
@@ -240,17 +293,106 @@ export function TodoModule({
                     ? 'badge-aqua'
                     : 'badge-neutral';
 
+            const isBusy = busyId === todo.id;
+            const isEditing = editingId === todo.id;
+
+            if (isEditing) {
+              return (
+                <form key={todo.id} className="inline-edit-panel" onSubmit={handleSaveEdit}>
+                  <div className="inline-edit-grid">
+                    <div className="field" style={{ gridColumn: '1 / -1' }}>
+                      <label>Task Title *</label>
+                      <input
+                        className="input"
+                        value={editTitle}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        autoFocus
+                        required
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Due Date</label>
+                      <input
+                        className="input"
+                        type="date"
+                        value={editDueDate}
+                        onChange={(e) => setEditDueDate(e.target.value)}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Repeat</label>
+                      <select
+                        className="select"
+                        value={editRecurrence}
+                        onChange={(e) => setEditRecurrence(e.target.value as TodoRecurrence)}
+                      >
+                        <option value="none">One-time</option>
+                        <option value="daily">Daily</option>
+                        <option value="weekly">Weekly</option>
+                        <option value="monthly">Monthly</option>
+                        <option value="quarterly">Quarterly</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>Priority</label>
+                      <select
+                        className="select"
+                        value={editPriority}
+                        onChange={(e) => setEditPriority(e.target.value as TodoPriority)}
+                      >
+                        <option value="normal">Normal</option>
+                        <option value="high">High (Starred)</option>
+                      </select>
+                    </div>
+                    <div className="field" style={{ gridColumn: '1 / -1' }}>
+                      <label>Notes</label>
+                      <input
+                        className="input"
+                        placeholder="Optional notes"
+                        value={editNotes}
+                        onChange={(e) => setEditNotes(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="form-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={savingEdit}
+                      onClick={cancelEdit}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="btn btn-primary btn-sm"
+                      disabled={savingEdit || !editTitle.trim()}
+                    >
+                      {savingEdit ? (
+                        <>
+                          <Loader2 size={13} className="spin" /> Saving…
+                        </>
+                      ) : (
+                        'Save'
+                      )}
+                    </button>
+                  </div>
+                </form>
+              );
+            }
+
             return (
               <div
                 key={todo.id}
                 className={`item-row todo-item-row ${todo.completed ? 'completed' : ''} ${
                   isHigh && !todo.completed ? 'priority-high' : ''
-                }`}
+                } ${isBusy ? 'is-busy' : ''}`}
               >
                 <div className="todo-row-primary">
                   <button
                     type="button"
                     className={`check-btn ${todo.completed ? 'checked' : ''}`}
+                    disabled={isBusy}
                     onClick={() => void handleToggleComplete(todo)}
                     aria-label={
                       isRecurring
@@ -265,14 +407,21 @@ export function TodoModule({
                         : undefined
                     }
                   >
-                    <Check size={13} strokeWidth={3} />
+                    {isBusy ? (
+                      <Loader2 size={12} className="spin" style={{ color: 'var(--accent-aqua)' }} />
+                    ) : (
+                      <Check size={13} strokeWidth={3} />
+                    )}
                   </button>
 
                   <button
                     type="button"
                     className={`star-inline-btn ${isHigh ? 'active' : ''}`}
+                    disabled={isBusy}
                     onClick={() =>
-                      void onUpdate(todo.id, { priority: isHigh ? 'normal' : 'high' })
+                      void withBusy(todo.id, () =>
+                        onUpdate(todo.id, { priority: isHigh ? 'normal' : 'high' })
+                      )
                     }
                     title={isHigh ? 'Remove high priority' : 'Star as high priority'}
                     aria-label="Toggle task priority"
@@ -282,12 +431,31 @@ export function TodoModule({
 
                   <div className="item-main">
                     <span className="item-title">{todo.title}</span>
+                    {todo.notes && (
+                      <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                        {todo.notes}
+                      </span>
+                    )}
                   </div>
+
+                  {!compact && (
+                    <button
+                      type="button"
+                      className="btn-ghost todo-delete-mobile"
+                      style={{ padding: 5, borderRadius: 8 }}
+                      disabled={isBusy}
+                      onClick={() => startEdit(todo)}
+                      title="Edit task"
+                    >
+                      <Edit3 size={14} />
+                    </button>
+                  )}
 
                   <button
                     type="button"
                     className="btn-danger-ghost todo-delete-mobile"
-                    onClick={() => void onDelete(todo.id)}
+                    disabled={isBusy}
+                    onClick={() => void withBusy(todo.id, () => onDelete(todo.id))}
                     title="Delete task"
                   >
                     <Trash2 size={14} />
@@ -316,7 +484,8 @@ export function TodoModule({
                           type="button"
                           className="btn btn-ghost btn-sm"
                           style={{ padding: '3px 7px', fontSize: '0.72rem' }}
-                          onClick={() => void onSnooze(todo.id, 1)}
+                          disabled={isBusy}
+                          onClick={() => void withBusy(todo.id, () => onSnooze(todo.id, 1))}
                           title="Snooze to tomorrow"
                         >
                           <Clock size={11} /> +1d
@@ -325,7 +494,8 @@ export function TodoModule({
                           type="button"
                           className="btn btn-ghost btn-sm"
                           style={{ padding: '3px 7px', fontSize: '0.72rem' }}
-                          onClick={() => void onSnooze(todo.id, 7)}
+                          disabled={isBusy}
+                          onClick={() => void withBusy(todo.id, () => onSnooze(todo.id, 7))}
                           title="Snooze +1 week"
                         >
                           +1w
@@ -334,9 +504,12 @@ export function TodoModule({
                       <input
                         type="date"
                         className="input todo-inline-date"
+                        disabled={isBusy}
                         value={todo.dueDate ?? ''}
                         onChange={(e) =>
-                          void onUpdate(todo.id, { dueDate: e.target.value || null })
+                          void withBusy(todo.id, () =>
+                            onUpdate(todo.id, { dueDate: e.target.value || null })
+                          )
                         }
                         title="Change due date"
                         aria-label="Change due date"
@@ -344,10 +517,24 @@ export function TodoModule({
                     </>
                   )}
 
+                  {!compact && (
+                    <button
+                      type="button"
+                      className="btn-ghost todo-delete-desktop"
+                      style={{ padding: 5, borderRadius: 8 }}
+                      disabled={isBusy}
+                      onClick={() => startEdit(todo)}
+                      title="Edit task"
+                    >
+                      <Edit3 size={14} />
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     className="btn-danger-ghost todo-delete-desktop"
-                    onClick={() => void onDelete(todo.id)}
+                    disabled={isBusy}
+                    onClick={() => void withBusy(todo.id, () => onDelete(todo.id))}
                     title="Delete task"
                   >
                     <Trash2 size={14} />
